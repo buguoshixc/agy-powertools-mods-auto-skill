@@ -11,7 +11,7 @@
   "scripts": {
     "build": "tsc -p tsconfig.json && node scripts/copy-ui-assets.mjs",
     "typecheck": "tsc -p tsconfig.json --noEmit",
-    "test": "node --test test/*.test.mjs",
+    "test": "node --experimental-test-isolation=none --test test/*.test.mjs",
     "install:plugin": "node scripts/install.mjs",
     "uninstall:plugin": "node scripts/uninstall.mjs"
   },

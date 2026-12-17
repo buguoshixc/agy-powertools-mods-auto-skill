@@ -1,0 +1,761 @@
+import assert from "node:assert/strict";
+import {
+  appendFileSync,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  readdirSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
+import { tmpdir } from "node:os";
+import { dirname, join } from "node:path";
+import { after, describe, test } from "node:test";
+import { fileURLToPath } from "node:url";
+
+import {
+  RULE_FILE_MAX_BYTES,
+  RULES_AGGREGATE_TOKEN_BUDGET,
+  computeRepoId,
+} from "../dist/index.js";
+import { startSidecarServer } from "../dist/sidecar/server.js";
+
+const testDir = dirname(fileURLToPath(import.meta.url));
+const projectRoot = join(testDir, "..");
+const tempRoot = mkdtempSync(join(tmpdir(), "agy-auto-skill-sidecar-"));
+const tmpData = join(tempRoot, "data");
+const tmpHome = join(tempRoot, "home");
+const tmpRepo = join(tempRoot, "repo");
+const transcriptsDir = join(tempRoot, "transcripts");
+const TOKEN = "test-secret-token";
+
+mkdirSync(tmpHome, { recursive: true });
+mkdirSync(tmpRepo, { recursive: true });
+mkdirSync(transcriptsDir, { recursive: true });
+writeFileSync(join(tmpRepo, "AGENTS.md"), "# Agents\n\nSee @[Style](docs/style.md).\n", "utf8");
+mkdirSync(join(tmpRepo, ".agents", "rules"), { recursive: true });
+writeFileSync(join(tmpRepo, ".agents", "rules", "existing.md"), "# Existing rule\n\nKeep diffs small.\n", "utf8");
+
+const server = await startSidecarServer({
+  port: 0,
+  dataDir: tmpData,
+  home: tmpHome,
+  token: TOKEN,
+  env: {},
+});
+
+after(async () => {
+  await server.close();
+  rmSync(tempRoot, { recursive: true, force: true });
+});
+
+function authHeaders(extra) {
+  return { "x-sidecar-token": TOKEN, ...(extra || {}) };
+}
+
+async function api(path, options = {}) {
+  const { method = "GET", body, headers } = options;
+  const init = { method, headers: authHeaders(headers) };
+  if (body !== undefined) {
+    init.headers["Content-Type"] = "application/json";
+    init.body = typeof body === "string" ? body : JSON.stringify(body);
+  }
+  const response = await fetch(`${server.origin}${path}`, init);
+  const text = await response.text();
+  let json = null;
+  try {
+    json = text ? JSON.parse(text) : null;
+  } catch {
+    json = null;
+  }
+  return { response, status: response.status, json, text };
+}
+
+function transcriptStep(stepIndex, type, extra = {}) {
+  return {
+    stepIndex,
+    source: type === "USER_INPUT" ? "USER_INPUT" : "MODEL",
+    type,
+    status: "DONE",
+    createdAt: `2026-02-01T00:00:${String(stepIndex % 60).padStart(2, "0")}.000Z`,
+    content: "",
+    toolCalls: [],
+    ...extra,
+  };
+}
+
+function writeJsonl(filePath, items) {
+  mkdirSync(dirname(filePath), { recursive: true });
+  writeFileSync(filePath, `${items.map((item) => JSON.stringify(item)).join("\n")}\n`, "utf8");
+}
+
+async function waitFor(check, timeoutMs) {
+  const deadline = Date.now() + timeoutMs;
+  for (;;) {
+    const result = await check();
+    if (result) return result;
+    if (Date.now() >= deadline) return null;
+    await new Promise((resolveWait) => setTimeout(resolveWait, 100));
+  }
+}
+
+describe("sidecar HTTP server", () => {
+  test("serves static UI assets and preload shim with security headers", async () => {
+    const cases = [
+      ["/", "text/html"],
+      ["/styles.css", "text/css"],
+      ["/app.js", "application/javascript"],
+      ["/preload.js", "application/javascript"],
+    ];
+    for (const [path, contentType] of cases) {
+      const response = await fetch(`${server.origin}${path}`);
+      assert.equal(response.status, 200, path);
+      assert.ok(
+        (response.headers.get("content-type") || "").startsWith(contentType),
+        `${path} content-type`,
+      );
+      assert.equal(response.headers.get("x-content-type-options"), "nosniff");
+      const csp = response.headers.get("content-security-policy") || "";
+      assert.ok(csp.includes("default-src 'self'"));
+      assert.ok(csp.includes("script-src 'self'"));
+      assert.ok(csp.includes("style-src 'self'"));
+      assert.ok(csp.includes("frame-ancestors *"));
+      const body = await response.text();
+      assert.ok(body.length > 0, `${path} body`);
+      if (path === "/") {
+        assert.ok(body.includes("/styles.css"));
+        assert.ok(body.includes("/preload.js"));
+        assert.ok(body.includes("/app.js"));
+        assert.ok(body.includes("ptmod-auto-skill-root"));
+      }
+      if (path === "/preload.js") {
+        assert.ok(body.includes("onWorkspaceChange"));
+      }
+    }
+
+    const missing = await fetch(`${server.origin}/does-not-exist`);
+    assert.equal(missing.status, 404);
+    assert.equal(missing.headers.get("x-content-type-options"), "nosniff");
+    assert.ok((missing.headers.get("content-security-policy") || "").includes("default-src 'self'"));
+  });
+
+  test("rejects missing or wrong tokens on /api/* and enforces body size limit", async () => {
+    const guarded = [
+      ["GET", "/api/overview"],
+      ["POST", "/api/drain"],
+      ["GET", "/api/candidates"],
+      ["GET", "/api/lessons"],
+      ["POST", "/api/lessons"],
+    ];
+    for (const [method, path] of guarded) {
+      const noToken = await fetch(`${server.origin}${path}`, { method });
+      assert.equal(noToken.status, 401, `${method} ${path} without token`);
+      assert.deepEqual(await noToken.json(), { error: "unauthorized" });
+
+      const wrongToken = await fetch(`${server.origin}${path}`, {
+        method,
+        headers: { "x-sidecar-token": "wrong-token" },
+      });
+      assert.equal(wrongToken.status, 401, `${method} ${path} with wrong token`);
+      assert.deepEqual(await wrongToken.json(), { error: "unauthorized" });
+    }
+
+    const queryToken = await fetch(`${server.origin}/api/candidates?token=${TOKEN}`);
+    assert.equal(queryToken.status, 200);
+
+    const oversized = JSON.stringify({ title: "x".repeat(300 * 1024) });
+    const tooLarge = await fetch(`${server.origin}/api/lessons`, {
+      method: "POST",
+      headers: authHeaders({ "Content-Type": "application/json" }),
+      body: oversized,
+    });
+    assert.equal(tooLarge.status, 413);
+    assert.deepEqual(await tooLarge.json(), { error: "payload_too_large" });
+
+    const badJson = await fetch(`${server.origin}/api/lessons`, {
+      method: "POST",
+      headers: authHeaders({ "Content-Type": "application/json" }),
+      body: "{not-json",
+    });
+    assert.equal(badJson.status, 400);
+    assert.deepEqual(await badJson.json(), { error: "invalid_json" });
+  });
+
+  test("generates an ephemeral token and honors env token when options are omitted", async () => {
+    const generated = await startSidecarServer({
+      port: 0,
+      dataDir: join(tempRoot, "defaults-data-1"),
+      home: tmpHome,
+      env: {},
+    });
+    try {
+      assert.ok(generated.token.length >= 32);
+      assert.equal(generated.origin, `http://127.0.0.1:${generated.port}`);
+      assert.ok(generated.port > 0);
+      const unauth = await fetch(`${generated.origin}/api/overview`);
+      assert.equal(unauth.status, 401);
+      const authed = await fetch(`${generated.origin}/api/overview`, {
+        headers: { "x-sidecar-token": generated.token },
+      });
+      assert.equal(authed.status, 200);
+    } finally {
+      await generated.close();
+    }
+
+    const fromEnv = await startSidecarServer({
+      port: 0,
+      dataDir: join(tempRoot, "defaults-data-2"),
+      home: tmpHome,
+      env: { ANTIGRAVITY_SIDECAR_UI_TOKEN: "  env-token-value  " },
+    });
+    try {
+      assert.equal(fromEnv.token, "env-token-value");
+      const authed = await fetch(`${fromEnv.origin}/api/overview`, {
+        headers: { "x-sidecar-token": "env-token-value" },
+      });
+      assert.equal(authed.status, 200);
+    } finally {
+      await fromEnv.close();
+    }
+  });
+
+  test("full E2E flow: drain, preview, apply, search without hit inflation, archive, dismiss", async () => {
+    const transcript1 = join(transcriptsDir, "transcript-1.jsonl");
+    const transcript2 = join(transcriptsDir, "transcript-2.jsonl");
+    writeJsonl(transcript1, [
+      transcriptStep(0, "USER_INPUT", { content: "<USER_REQUEST>修复 TypeScript 构建失败</USER_REQUEST>" }),
+      transcriptStep(1, "TOOL_CALL", {
+        status: "ERROR",
+        exitCode: 1,
+        content:
+          "src/example.test.ts(3,1): error TS2304: Cannot find name 'describe'.\nBuild failed",
+        toolCalls: [{ name: "run_command", args: { CommandLine: "npm run build" } }],
+      }),
+      transcriptStep(2, "TOOL_CALL", {
+        toolCalls: [
+          {
+            name: "edit_file",
+            args: { TargetFile: "tsconfig.json", TargetContent: '{"types":["node"]}' },
+          },
+        ],
+      }),
+      transcriptStep(3, "TOOL_CALL", {
+        status: "DONE",
+        exitCode: 0,
+        content: "Build succeeded",
+        toolCalls: [{ name: "run_command", args: { CommandLine: "npm run build" } }],
+      }),
+      transcriptStep(4, "NO_TOOL_CALL", { content: "Added node types to tsconfig.json." }),
+    ]);
+    writeJsonl(transcript2, [
+      transcriptStep(0, "USER_INPUT", {
+        content: "不要再用 npm install 了，改用 pnpm install --frozen-lockfile 安装依赖，避免锁文件漂移",
+      }),
+      transcriptStep(1, "NO_TOOL_CALL", { content: "Understood." }),
+    ]);
+
+    const spoolDir = join(tmpData, "spool");
+    mkdirSync(spoolDir, { recursive: true });
+    const now = new Date().toISOString();
+    const spoolEvents = [
+      {
+        eventType: "PostToolUse",
+        ts: now,
+        conversationId: "conv-e2e-1",
+        workspacePaths: [tmpRepo],
+        cwd: tmpRepo,
+        transcriptPath: transcript1,
+        toolName: "run_command",
+        toolCallId: "call-1",
+        stepIdx: 1,
+        commandSummary: "npm run build",
+        error: "src/example.test.ts(3,1): error TS2304: Cannot find name 'describe'.\nBuild failed",
+      },
+      {
+        eventType: "PostToolUse",
+        ts: now,
+        conversationId: "conv-e2e-1",
+        workspacePaths: [tmpRepo],
+        cwd: tmpRepo,
+        transcriptPath: transcript1,
+        toolName: "run_command",
+        toolCallId: "call-2",
+        stepIdx: 3,
+        commandSummary: "npm run build",
+      },
+      {
+        eventType: "Stop",
+        ts: now,
+        conversationId: "conv-e2e-1",
+        workspacePaths: [tmpRepo],
+        cwd: tmpRepo,
+        transcriptPath: transcript1,
+        lastUserInput: "修复 TypeScript 构建失败",
+        terminationReason: "COMPLETED",
+      },
+      {
+        eventType: "PostToolUse",
+        ts: now,
+        conversationId: "conv-e2e-2",
+        workspacePaths: [tmpRepo],
+        cwd: tmpRepo,
+        transcriptPath: transcript2,
+        toolName: "run_command",
+        toolCallId: "call-3",
+        stepIdx: 1,
+        commandSummary: "pnpm install --frozen-lockfile",
+      },
+      {
+        eventType: "Stop",
+        ts: now,
+        conversationId: "conv-e2e-2",
+        workspacePaths: [tmpRepo],
+        cwd: tmpRepo,
+        transcriptPath: transcript2,
+        lastUserInput:
+          "不要再用 npm install 了，改用 pnpm install --frozen-lockfile 安装依赖，避免锁文件漂移",
+        terminationReason: "COMPLETED",
+      },
+    ];
+    writeFileSync(
+      join(spoolDir, "events.jsonl"),
+      `${spoolEvents.map((event) => JSON.stringify(event)).join("\n")}\n`,
+      "utf8",
+    );
+
+    const drain = await api("/api/drain", { method: "POST" });
+    assert.equal(drain.status, 200, drain.text);
+    assert.equal(drain.json.ok, true);
+    for (const key of [
+      "processedEvents",
+      "createdCandidates",
+      "mergedCandidates",
+      "suppressedCandidates",
+    ]) {
+      assert.equal(typeof drain.json[key], "number", key);
+    }
+    assert.equal(typeof drain.json.spoolLastDrain, "string");
+
+    const repoId = computeRepoId(tmpRepo);
+    const overview = await api(`/api/overview?repoPath=${encodeURIComponent(tmpRepo)}`);
+    assert.equal(overview.status, 200, overview.text);
+    assert.equal(overview.json.pluginId, "agy-powertools-mods-auto-skill");
+    assert.equal(overview.json.version, "0.1.0");
+    assert.ok(Array.isArray(overview.json.repos));
+    assert.ok(overview.json.activeRepo);
+    assert.equal(overview.json.activeRepo.repoId, repoId);
+    assert.ok(overview.json.stats.candidates >= 2);
+    assert.equal(overview.json.budget.perFileLimitBytes, RULE_FILE_MAX_BYTES);
+    assert.equal(overview.json.budget.aggregateTokenBudget, RULES_AGGREGATE_TOKEN_BUDGET);
+    assert.ok(overview.json.budget.files.length >= 2);
+    const agentsEntry = overview.json.budget.files.find(
+      (entry) => entry.relativePath === "AGENTS.md",
+    );
+    assert.ok(agentsEntry);
+    assert.deepEqual(agentsEntry.includeRefs, ["docs/style.md"]);
+    assert.equal(overview.json.powertoolsMeta.available, false);
+    assert.equal(typeof overview.json.spoolLastDrain, "string");
+
+    const pending = await api(`/api/candidates?repoId=${repoId}&status=pending&limit=50`);
+    assert.equal(pending.status, 200, pending.text);
+    assert.ok(pending.json.candidates.length >= 2);
+    const loopCandidate = pending.json.candidates.find(
+      (candidate) => candidate.signalType === "error_fix_loop",
+    );
+    const correctionCandidate = pending.json.candidates.find(
+      (candidate) => candidate.signalType === "user_correction",
+    );
+    assert.ok(loopCandidate, "expected an error_fix_loop candidate");
+    assert.ok(correctionCandidate, "expected a user_correction candidate");
+    assert.equal(loopCandidate.repoId, repoId);
+    assert.ok(loopCandidate.occurrenceCount >= 1);
+    assert.equal(loopCandidate.status, "pending");
+
+    const previewBody = {
+      targetTier: "rule",
+      ruleMode: "rule_file",
+      slug: "ts2304-describe-fix",
+      title: "Fix TS2304 describe types",
+      problemSummary:
+        "TypeScript build fails with TS2304 when @types/node is missing from tsconfig types.",
+      resolutionSummary:
+        "Install @types/node as a dev dependency and add node to tsconfig.json types.",
+      markdownContent:
+        "# Fix TS2304 describe types\n\n## Problem\n\nMissing node types.\n\n## Resolution\n\nAdd @types/node to tsconfig types.\n",
+      repoPath: tmpRepo,
+    };
+    const targetRelativePath = ".agents/rules/auto-skill-ts2304-describe-fix.md";
+    const targetAbsolutePath = join(tmpRepo, ...targetRelativePath.split("/"));
+
+    const missingCandidate = await api("/api/candidates/cand_missing/preview", {
+      method: "POST",
+      body: previewBody,
+    });
+    assert.equal(missingCandidate.status, 404);
+
+    const preview = await api(
+      `/api/candidates/${encodeURIComponent(loopCandidate.id)}/preview`,
+      { method: "POST", body: previewBody },
+    );
+    assert.equal(preview.status, 200, preview.text);
+    assert.equal(preview.json.ok, true);
+    assert.equal(preview.json.targetRelativePath, targetRelativePath);
+    assert.ok(preview.json.unifiedDiff.includes(`--- a/${targetRelativePath}`));
+    assert.ok(preview.json.unifiedDiff.includes(`+++ b/${targetRelativePath}`));
+    assert.ok(preview.json.unifiedDiff.includes("+# Fix TS2304 describe types"));
+    assert.ok(preview.json.unifiedDiff.includes("@@"));
+    assert.ok(preview.json.budgetBefore);
+    assert.ok(preview.json.budgetImpact);
+    assert.ok(preview.json.budgetImpact.nextFileBytes > 0);
+    assert.ok(
+      preview.json.budgetImpact.nextTotalTokens > preview.json.budgetBefore.totalEstimatedTokens,
+    );
+    assert.ok(Array.isArray(preview.json.warnings));
+    assert.equal(existsSync(targetAbsolutePath), false, "preview must not write the target file");
+
+    const apply = await api(
+      `/api/candidates/${encodeURIComponent(loopCandidate.id)}/apply`,
+      { method: "POST", body: previewBody },
+    );
+    assert.equal(apply.status, 200, apply.text);
+    assert.equal(apply.json.ok, true);
+    assert.equal(apply.json.targetRelativePath, targetRelativePath);
+    assert.equal(apply.json.backupPath, null);
+    assert.ok(apply.json.lesson);
+    assert.equal(apply.json.lesson.tier, "rule");
+    assert.equal(apply.json.lesson.targetPath, targetRelativePath);
+    assert.equal(apply.json.lesson.sourceCandidateId, loopCandidate.id);
+    assert.equal(apply.json.lesson.repoId, repoId);
+    assert.ok(apply.json.unifiedDiff.includes("+# Fix TS2304 describe types"));
+    assert.ok(apply.json.budget);
+    assert.equal(
+      apply.json.budget.totalEstimatedTokens,
+      preview.json.budgetImpact.nextTotalTokens,
+    );
+    assert.equal(existsSync(targetAbsolutePath), true, "apply must write the rule file");
+    const ruleText = readFileSync(targetAbsolutePath, "utf8");
+    assert.equal(ruleText, preview.json.nextContent);
+    assert.ok(ruleText.includes("Fix TS2304 describe types"));
+
+    const approved = await api(`/api/candidates?repoId=${repoId}&status=approved_rule`);
+    assert.equal(approved.status, 200);
+    assert.ok(
+      approved.json.candidates.some(
+        (candidate) => candidate.id === loopCandidate.id && candidate.status === "approved_rule",
+      ),
+    );
+
+    const search = await api(
+      `/api/lessons?repoId=${repoId}&q=${encodeURIComponent("TS2304 missing describe")}`,
+    );
+    assert.equal(search.status, 200, search.text);
+    const found = search.json.lessons.find((lesson) => lesson.id === apply.json.lesson.id);
+    assert.ok(found, "expected applied lesson in search results");
+    assert.equal(found.hitCount, 0);
+    assert.equal(found.lastHitAt, null);
+
+    const searchAgain = await api(`/api/lessons?repoId=${repoId}&q=TS2304`);
+    const foundAgain = searchAgain.json.lessons.find(
+      (lesson) => lesson.id === apply.json.lesson.id,
+    );
+    assert.ok(foundAgain);
+    assert.equal(foundAgain.hitCount, 0, "UI search must not inflate hitCount");
+    assert.equal(foundAgain.lastHitAt, null);
+
+    const listed = await api(`/api/lessons?repoId=${repoId}&tier=rule&limit=20`);
+    assert.equal(listed.status, 200);
+    assert.ok(listed.json.lessons.some((lesson) => lesson.id === apply.json.lesson.id));
+
+    const archive = await api(
+      `/api/lessons/${encodeURIComponent(apply.json.lesson.id)}/archive`,
+      { method: "POST" },
+    );
+    assert.equal(archive.status, 200, archive.text);
+    assert.equal(archive.json.ok, true);
+    assert.equal(archive.json.lesson.status, "archived");
+
+    const afterArchive = await api(`/api/lessons?repoId=${repoId}&q=TS2304`);
+    assert.equal(
+      afterArchive.json.lessons.some((lesson) => lesson.id === apply.json.lesson.id),
+      false,
+    );
+    const archivedList = await api(`/api/lessons?repoId=${repoId}&status=archived&limit=50`);
+    assert.ok(
+      archivedList.json.lessons.some(
+        (lesson) => lesson.id === apply.json.lesson.id && lesson.status === "archived",
+      ),
+    );
+
+    const dismiss = await api(
+      `/api/candidates/${encodeURIComponent(correctionCandidate.id)}/dismiss`,
+      { method: "POST" },
+    );
+    assert.equal(dismiss.status, 200, dismiss.text);
+    assert.equal(dismiss.json.ok, true);
+    assert.equal(dismiss.json.candidate.id, correctionCandidate.id);
+    assert.equal(dismiss.json.candidate.status, "dismissed");
+
+    const pendingAfter = await api(`/api/candidates?repoId=${repoId}&status=pending`);
+    assert.equal(
+      pendingAfter.json.candidates.some((candidate) => candidate.id === correctionCandidate.id),
+      false,
+    );
+    const dismissedList = await api(`/api/candidates?repoId=${repoId}&status=dismissed`);
+    assert.ok(
+      dismissedList.json.candidates.some(
+        (candidate) => candidate.id === correctionCandidate.id && candidate.status === "dismissed",
+      ),
+    );
+
+    const finalOverview = await api(`/api/overview?repoId=${repoId}`);
+    assert.equal(finalOverview.status, 200);
+    assert.ok(finalOverview.json.stats.auditLogs >= 3);
+  });
+
+  test("manual capture writes memory directly and queues rule/skill as pending candidates", async () => {
+    const repoId = computeRepoId(tmpRepo);
+    const memory = await api("/api/lessons", {
+      method: "POST",
+      body: {
+        title: "pnpm store cache cleanup",
+        problem: "pnpm store grows after many branch switches",
+        solution: "Run pnpm store prune periodically.",
+        errorSignature: "ENOSPC pnpm store",
+        tags: ["pnpm", "cache"],
+        tier: "memory",
+        repoPath: tmpRepo,
+      },
+    });
+    assert.equal(memory.status, 200, memory.text);
+    assert.equal(memory.json.recorded, true);
+    assert.equal(memory.json.writtenToDisk, false);
+    assert.equal(memory.json.lesson.tier, "memory");
+    assert.equal(memory.json.lesson.status, "active");
+    assert.deepEqual(memory.json.lesson.tags, ["pnpm", "cache"]);
+
+    const search = await api(
+      `/api/lessons?repoId=${repoId}&q=${encodeURIComponent("pnpm store prune")}&tier=memory`,
+    );
+    assert.equal(search.status, 200, search.text);
+    const foundMemory = search.json.lessons.find(
+      (lesson) => lesson.id === memory.json.lesson.id,
+    );
+    assert.ok(foundMemory);
+    assert.equal(foundMemory.hitCount, 0);
+
+    const rulesDir = join(tmpRepo, ".agents", "rules");
+    const beforeRuleFiles = readdirSync(rulesDir).sort();
+    const queued = await api("/api/lessons", {
+      method: "POST",
+      body: {
+        title: "Never mix npm and pnpm in one repo",
+        problem: "Mixing package managers creates conflicting lockfiles.",
+        solution: "Standardize on pnpm and remove package-lock.json.",
+        tags: ["pnpm", "package-manager"],
+        tier: "rule",
+        repoPath: tmpRepo,
+      },
+    });
+    assert.equal(queued.status, 200, queued.text);
+    assert.equal(queued.json.recorded, false);
+    assert.equal(queued.json.pendingApproval, true);
+    assert.equal(queued.json.writtenToDisk, false);
+    assert.equal(queued.json.candidate.status, "pending");
+    assert.equal(queued.json.candidate.recommendedTier, "rule");
+    assert.deepEqual(readdirSync(rulesDir).sort(), beforeRuleFiles);
+    assert.equal(
+      existsSync(join(rulesDir, "auto-skill-never-mix-npm-and-pnpm-in-one-repo.md")),
+      false,
+    );
+
+    const queuedSkill = await api("/api/lessons", {
+      method: "POST",
+      body: {
+        title: "Release checklist",
+        problem: "Release steps are easy to miss.",
+        solution: "Run tests, build, and tag the release.",
+        tier: "skill",
+        repoPath: tmpRepo,
+      },
+    });
+    assert.equal(queuedSkill.status, 200, queuedSkill.text);
+    assert.equal(queuedSkill.json.recorded, false);
+    assert.equal(queuedSkill.json.pendingApproval, true);
+    assert.equal(queuedSkill.json.candidate.recommendedTier, "skill");
+    assert.equal(existsSync(join(tmpRepo, ".agents", "skills")), false);
+
+    const invalidTier = await api("/api/lessons", {
+      method: "POST",
+      body: { title: "x", problem: "y", solution: "z", tier: "bogus" },
+    });
+    assert.equal(invalidTier.status, 400);
+    const missingFields = await api("/api/lessons", {
+      method: "POST",
+      body: { title: "only title" },
+    });
+    assert.equal(missingFields.status, 400);
+  });
+
+  test("background spool watcher drains appended events automatically", async () => {
+    const repoId = computeRepoId(tmpRepo);
+    const transcript3 = join(transcriptsDir, "transcript-3.jsonl");
+    writeJsonl(transcript3, [
+      transcriptStep(0, "USER_INPUT", { content: "<USER_REQUEST>修复 ESLint 失败</USER_REQUEST>" }),
+      transcriptStep(1, "TOOL_CALL", {
+        status: "ERROR",
+        exitCode: 1,
+        content: "error ESLint: 'foo' is defined but never used",
+        toolCalls: [{ name: "run_command", args: { CommandLine: "npm run lint" } }],
+      }),
+      transcriptStep(2, "TOOL_CALL", {
+        toolCalls: [{ name: "edit_file", args: { TargetFile: "src/foo.ts" } }],
+      }),
+      transcriptStep(3, "TOOL_CALL", {
+        status: "DONE",
+        exitCode: 0,
+        content: "Lint passed",
+        toolCalls: [{ name: "run_command", args: { CommandLine: "npm run lint" } }],
+      }),
+      transcriptStep(6, "NO_TOOL_CALL", { content: "Removed the unused variable." }),
+    ]);
+    const event = {
+      eventType: "Stop",
+      ts: new Date().toISOString(),
+      conversationId: "conv-e2e-watch",
+      workspacePaths: [tmpRepo],
+      cwd: tmpRepo,
+      transcriptPath: transcript3,
+      lastUserInput: "修复 ESLint 失败",
+      terminationReason: "COMPLETED",
+    };
+    appendFileSync(
+      join(tmpData, "spool", "events.jsonl"),
+      `${JSON.stringify(event)}\n`,
+      "utf8",
+    );
+    const captured = await waitFor(async () => {
+      const list = await api(`/api/candidates?repoId=${repoId}&status=pending&limit=100`);
+      return list.json.candidates.find(
+        (candidate) =>
+          candidate.signalType === "error_fix_loop" &&
+          candidate.conversationId === "conv-e2e-watch",
+      );
+    }, 8000);
+    assert.ok(captured, "expected watcher or periodic sweep to capture the appended spool event");
+  });
+
+  test("overview exposes read-only non-secret Powertools provider metadata", async () => {
+    const providersPath = join(
+      tmpHome,
+      ".gemini",
+      "antigravity",
+      "plugin_data",
+      "agy-powertools",
+      "ai-providers.json",
+    );
+    mkdirSync(dirname(providersPath), { recursive: true });
+    const fakeSecret = "sk-sidecar-test-secret-should-not-leak";
+    writeFileSync(
+      providersPath,
+      JSON.stringify({
+        providers: [
+          {
+            id: "openai",
+            name: "OpenAI Compatible",
+            protocol: "openai",
+            baseUrl: `https://user:${fakeSecret}@api.example.com/v1?token=${fakeSecret}`,
+            models: ["gpt-4.1", { id: "o3" }],
+            apiKey: fakeSecret,
+          },
+        ],
+      }),
+      "utf8",
+    );
+    const overview = await api("/api/overview");
+    assert.equal(overview.status, 200, overview.text);
+    const meta = overview.json.powertoolsMeta;
+    assert.equal(meta.available, true);
+    assert.equal(meta.path, providersPath);
+    assert.equal(meta.providers.length, 1);
+    assert.equal(meta.providers[0].name, "OpenAI Compatible");
+    assert.equal(meta.providers[0].protocol, "openai");
+    assert.deepEqual(meta.providers[0].models, ["gpt-4.1", "o3"]);
+    assert.equal(JSON.stringify(meta).includes(fakeSecret), false);
+    assert.ok(meta.providers[0].baseUrl.includes("[REDACTED]"));
+  });
+});
+
+describe("sidecar UI static security scan", () => {
+  test("UI files contain no unsafe DOM APIs, inline handlers, inline scripts, or styles", () => {
+    const files = {
+      html: join(projectRoot, "src", "sidecar", "ui", "index.html"),
+      js: join(projectRoot, "src", "sidecar", "ui", "app.js"),
+      css: join(projectRoot, "src", "sidecar", "ui", "styles.css"),
+    };
+    const forbidden = [
+      { name: "innerHTML", pattern: /innerHTML/i },
+      { name: "outerHTML", pattern: /outerHTML/i },
+      { name: "insertAdjacentHTML", pattern: /insertAdjacentHTML/i },
+      { name: "eval(", pattern: /\beval\s*\(/i },
+      { name: "new Function", pattern: /new\s+Function/i },
+      { name: "inline event handler on*=", pattern: /\bon[a-z]+\s*=/i },
+    ];
+    const contents = {};
+    for (const [key, filePath] of Object.entries(files)) {
+      const raw = readFileSync(filePath, "utf8");
+      contents[key] = raw;
+      assert.ok(raw.length > 0, `${filePath} should not be empty`);
+      for (const rule of forbidden) {
+        assert.equal(rule.pattern.test(raw), false, `${filePath} must not contain ${rule.name}`);
+      }
+    }
+
+    assert.equal(/<style[\s>]/i.test(contents.html), false);
+    assert.equal(/\sstyle\s*=/i.test(contents.html), false);
+    const scriptTags = [...contents.html.matchAll(/<script\b([^>]*)>/gi)];
+    const inlineScripts = scriptTags.filter((match) => !/\bsrc\s*=/i.test(match[1] || ""));
+    assert.equal(inlineScripts.length, 0, "index.html must not contain inline <script> blocks");
+    assert.ok(contents.html.includes('class="ptmod-auto-skill-root"'));
+
+    assert.ok(contents.js.includes("document.createElement"));
+    assert.ok(contents.js.includes("textContent"));
+    assert.ok(contents.js.includes("x-sidecar-token"));
+    assert.ok(contents.js.includes("onWorkspaceChange"));
+    assert.ok(contents.js.includes("workspace-change"));
+    assert.ok(contents.js.includes("addEventListener"));
+
+    assert.ok(contents.css.includes(":root.dark"));
+    assert.ok(contents.css.includes('body[data-agy-theme="dark"]'));
+    const semanticVariables = [
+      "--background",
+      "--card",
+      "--sidebar",
+      "--border",
+      "--foreground",
+      "--secondary",
+      "--secondary-foreground",
+      "--muted-foreground",
+      "--primary",
+      "--success",
+      "--warning",
+      "--error",
+    ];
+    for (const variable of semanticVariables) {
+      assert.ok(
+        contents.css.includes(`var(${variable},`),
+        `styles.css should reuse var(${variable}, ...)`,
+      );
+    }
+    const classNames = [...contents.css.matchAll(/\.([a-zA-Z_-][a-zA-Z0-9_-]*)/g)].map(
+      (match) => match[1],
+    );
+    for (const name of classNames) {
+      if (name === "dark") continue;
+      assert.ok(
+        name.startsWith("ptmod-auto-skill-"),
+        `unexpected CSS class selector .${name}`,
+      );
+    }
+  });
+});

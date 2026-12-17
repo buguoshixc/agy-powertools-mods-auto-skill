@@ -1,0 +1,1005 @@
+/* Auto-Skill Sidecar UI: scoped under .ptmod-auto-skill-root, semantic theme variables only. */
+
+:root {
+  --ptmod-auto-skill-bg: var(--background, #ffffff);
+  --ptmod-auto-skill-card: var(--card, #ffffff);
+  --ptmod-auto-skill-sidebar: var(--sidebar, #f8fafc);
+  --ptmod-auto-skill-border: var(--border, #e2e8f0);
+  --ptmod-auto-skill-fg: var(--foreground, #0f172a);
+  --ptmod-auto-skill-secondary: var(--secondary, #f1f5f9);
+  --ptmod-auto-skill-secondary-fg: var(--secondary-foreground, #1e293b);
+  --ptmod-auto-skill-muted-fg: var(--muted-foreground, #64748b);
+  --ptmod-auto-skill-primary: var(--primary, #2563eb);
+  --ptmod-auto-skill-primary-fg: #ffffff;
+  --ptmod-auto-skill-success: var(--success, #16a34a);
+  --ptmod-auto-skill-warning: var(--warning, #d97706);
+  --ptmod-auto-skill-error: var(--error, #dc2626);
+  --ptmod-auto-skill-diff-add-bg: #dcfce7;
+  --ptmod-auto-skill-diff-add-fg: #14532d;
+  --ptmod-auto-skill-diff-del-bg: #fee2e2;
+  --ptmod-auto-skill-diff-del-fg: #7f1d1d;
+  --ptmod-auto-skill-diff-hunk-bg: #dbeafe;
+  --ptmod-auto-skill-diff-hunk-fg: #1e3a8a;
+}
+
+:root.dark,
+body.dark,
+body[data-agy-theme="dark"] {
+  --ptmod-auto-skill-bg: var(--background, #0b1120);
+  --ptmod-auto-skill-card: var(--card, #111827);
+  --ptmod-auto-skill-sidebar: var(--sidebar, #0f172a);
+  --ptmod-auto-skill-border: var(--border, #243041);
+  --ptmod-auto-skill-fg: var(--foreground, #e5e7eb);
+  --ptmod-auto-skill-secondary: var(--secondary, #1e293b);
+  --ptmod-auto-skill-secondary-fg: var(--secondary-foreground, #f1f5f9);
+  --ptmod-auto-skill-muted-fg: var(--muted-foreground, #94a3b8);
+  --ptmod-auto-skill-primary: var(--primary, #60a5fa);
+  --ptmod-auto-skill-primary-fg: #0b1120;
+  --ptmod-auto-skill-success: var(--success, #4ade80);
+  --ptmod-auto-skill-warning: var(--warning, #fbbf24);
+  --ptmod-auto-skill-error: var(--error, #f87171);
+  --ptmod-auto-skill-diff-add-bg: #052e1a;
+  --ptmod-auto-skill-diff-add-fg: #86efac;
+  --ptmod-auto-skill-diff-del-bg: #3b0a0a;
+  --ptmod-auto-skill-diff-del-fg: #fca5a5;
+  --ptmod-auto-skill-diff-hunk-bg: #172554;
+  --ptmod-auto-skill-diff-hunk-fg: #93c5fd;
+}
+
+.ptmod-auto-skill-root,
+.ptmod-auto-skill-root * {
+  box-sizing: border-box;
+}
+
+.ptmod-auto-skill-root {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  width: 100%;
+  min-width: 0;
+  max-width: 100%;
+  min-height: 100vh;
+  margin: 0;
+  padding: 10px 12px 16px;
+  background: var(--ptmod-auto-skill-bg);
+  color: var(--ptmod-auto-skill-fg);
+  font-family: ui-sans-serif, system-ui, -apple-system, "Segoe UI", "Microsoft YaHei", sans-serif;
+  font-size: 12.5px;
+  line-height: 1.45;
+  overflow-x: hidden;
+}
+
+.ptmod-auto-skill-loading {
+  padding: 20px 8px;
+  color: var(--ptmod-auto-skill-muted-fg);
+  font-size: 12px;
+  text-align: center;
+}
+
+/* Top bar */
+.ptmod-auto-skill-topbar {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 9px 10px;
+  background: var(--ptmod-auto-skill-card);
+  border: 1px solid var(--ptmod-auto-skill-border);
+  border-radius: 10px;
+}
+
+.ptmod-auto-skill-title-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px 8px;
+}
+
+.ptmod-auto-skill-title-block {
+  display: flex;
+  align-items: baseline;
+  gap: 6px;
+  min-width: 0;
+}
+
+.ptmod-auto-skill-title {
+  margin: 0;
+  font-size: 15px;
+  font-weight: 700;
+  letter-spacing: -0.01em;
+  white-space: nowrap;
+}
+
+.ptmod-auto-skill-subtitle {
+  color: var(--ptmod-auto-skill-muted-fg);
+  font-size: 10.5px;
+  white-space: nowrap;
+}
+
+.ptmod-auto-skill-repo-controls {
+  display: flex;
+  flex: 1 1 170px;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  max-width: 100%;
+}
+
+.ptmod-auto-skill-repo-select {
+  flex: 1 1 auto;
+  min-width: 0;
+  max-width: 100%;
+}
+
+/* Form controls */
+.ptmod-auto-skill-select,
+.ptmod-auto-skill-input,
+.ptmod-auto-skill-textarea {
+  width: 100%;
+  min-width: 0;
+  max-width: 100%;
+  padding: 5px 7px;
+  background: var(--ptmod-auto-skill-bg);
+  color: var(--ptmod-auto-skill-fg);
+  border: 1px solid var(--ptmod-auto-skill-border);
+  border-radius: 6px;
+  font: inherit;
+  font-size: 12px;
+  line-height: 1.4;
+}
+
+.ptmod-auto-skill-textarea {
+  min-height: 112px;
+  font-family: ui-monospace, "Cascadia Code", Consolas, "Courier New", monospace;
+  font-size: 11.5px;
+  resize: vertical;
+}
+
+.ptmod-auto-skill-select:focus-visible,
+.ptmod-auto-skill-input:focus-visible,
+.ptmod-auto-skill-textarea:focus-visible,
+.ptmod-auto-skill-button:focus-visible,
+.ptmod-auto-skill-tab:focus-visible,
+.ptmod-auto-skill-editor-summary:focus-visible {
+  outline: 2px solid var(--ptmod-auto-skill-primary);
+  outline-offset: 1px;
+}
+
+.ptmod-auto-skill-button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  padding: 5px 9px;
+  background: var(--ptmod-auto-skill-secondary);
+  color: var(--ptmod-auto-skill-secondary-fg);
+  border: 1px solid var(--ptmod-auto-skill-border);
+  border-radius: 6px;
+  font: inherit;
+  font-size: 11.5px;
+  font-weight: 600;
+  line-height: 1.3;
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+.ptmod-auto-skill-button:hover:not([disabled]) {
+  border-color: var(--ptmod-auto-skill-primary);
+}
+
+.ptmod-auto-skill-button[disabled] {
+  opacity: 0.55;
+  cursor: not-allowed;
+}
+
+.ptmod-auto-skill-button-primary {
+  background: var(--ptmod-auto-skill-primary);
+  color: var(--ptmod-auto-skill-primary-fg);
+  border-color: var(--ptmod-auto-skill-primary);
+}
+
+.ptmod-auto-skill-button-danger {
+  background: transparent;
+  color: var(--ptmod-auto-skill-error);
+  border-color: var(--ptmod-auto-skill-border);
+}
+
+.ptmod-auto-skill-button-danger:hover:not([disabled]) {
+  border-color: var(--ptmod-auto-skill-error);
+}
+
+.ptmod-auto-skill-button-small {
+  padding: 3px 7px;
+  font-size: 11px;
+}
+
+/* Budget gauge */
+.ptmod-auto-skill-budget-summary {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+}
+
+.ptmod-auto-skill-budget-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 2px 8px;
+}
+
+.ptmod-auto-skill-budget-label {
+  color: var(--ptmod-auto-skill-muted-fg);
+  font-size: 10.5px;
+  font-weight: 700;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+}
+
+.ptmod-auto-skill-budget-value {
+  font-size: 11.5px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+}
+
+.ptmod-auto-skill-budget-summary-warn .ptmod-auto-skill-budget-value {
+  color: var(--ptmod-auto-skill-warning);
+}
+
+.ptmod-auto-skill-budget-summary-danger .ptmod-auto-skill-budget-value {
+  color: var(--ptmod-auto-skill-error);
+}
+
+.ptmod-auto-skill-budget-bar {
+  width: 100%;
+  height: 8px;
+  overflow: hidden;
+  background: var(--ptmod-auto-skill-secondary);
+  border: 1px solid var(--ptmod-auto-skill-border);
+  border-radius: 999px;
+}
+
+.ptmod-auto-skill-budget-bar-compact {
+  height: 6px;
+}
+
+.ptmod-auto-skill-budget-bar-large {
+  height: 11px;
+}
+
+.ptmod-auto-skill-budget-fill {
+  height: 100%;
+  border-radius: 999px;
+  transition: width 0.18s ease;
+}
+
+.ptmod-auto-skill-budget-normal {
+  background: var(--ptmod-auto-skill-success);
+}
+
+.ptmod-auto-skill-budget-warn {
+  background: var(--ptmod-auto-skill-warning);
+}
+
+.ptmod-auto-skill-budget-danger {
+  background: var(--ptmod-auto-skill-error);
+}
+
+/* Notices */
+.ptmod-auto-skill-notice {
+  display: flex;
+  align-items: flex-start;
+  gap: 6px;
+  padding: 6px 9px;
+  background: var(--ptmod-auto-skill-card);
+  border: 1px solid var(--ptmod-auto-skill-border);
+  border-left-width: 3px;
+  border-radius: 6px;
+  font-size: 11.5px;
+  overflow-wrap: anywhere;
+}
+
+.ptmod-auto-skill-notice-info {
+  border-left-color: var(--ptmod-auto-skill-primary);
+}
+
+.ptmod-auto-skill-notice-success {
+  border-left-color: var(--ptmod-auto-skill-success);
+}
+
+.ptmod-auto-skill-notice-warning {
+  border-left-color: var(--ptmod-auto-skill-warning);
+}
+
+.ptmod-auto-skill-notice-error {
+  border-left-color: var(--ptmod-auto-skill-error);
+  color: var(--ptmod-auto-skill-error);
+}
+
+.ptmod-auto-skill-notice-text {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+/* Tabs */
+.ptmod-auto-skill-tabs {
+  display: flex;
+  gap: 2px;
+  border-bottom: 1px solid var(--ptmod-auto-skill-border);
+}
+
+.ptmod-auto-skill-tab {
+  flex: 1 1 0;
+  min-width: 0;
+  padding: 6px 4px;
+  background: transparent;
+  color: var(--ptmod-auto-skill-muted-fg);
+  border: none;
+  border-bottom: 2px solid transparent;
+  font: inherit;
+  font-size: 12px;
+  font-weight: 600;
+  text-align: center;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  cursor: pointer;
+}
+
+.ptmod-auto-skill-tab:hover {
+  color: var(--ptmod-auto-skill-fg);
+}
+
+.ptmod-auto-skill-tab-active {
+  color: var(--ptmod-auto-skill-fg);
+  border-bottom-color: var(--ptmod-auto-skill-primary);
+}
+
+.ptmod-auto-skill-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  min-width: 0;
+}
+
+/* Toolbars */
+.ptmod-auto-skill-toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.ptmod-auto-skill-toolbar-row {
+  display: flex;
+  flex: 1 1 180px;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.ptmod-auto-skill-toolbar-row .ptmod-auto-skill-input,
+.ptmod-auto-skill-toolbar-row .ptmod-auto-skill-select {
+  flex: 1 1 auto;
+  width: auto;
+  min-width: 0;
+}
+
+.ptmod-auto-skill-toolbar-select {
+  flex: 0 1 112px;
+  width: auto;
+  min-width: 0;
+}
+
+.ptmod-auto-skill-toolbar-label {
+  color: var(--ptmod-auto-skill-muted-fg);
+  font-size: 11px;
+  white-space: nowrap;
+}
+
+.ptmod-auto-skill-toolbar-count {
+  margin-left: auto;
+  color: var(--ptmod-auto-skill-muted-fg);
+  font-size: 11px;
+  white-space: nowrap;
+}
+
+.ptmod-auto-skill-field {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  min-width: 0;
+}
+
+.ptmod-auto-skill-field-label {
+  color: var(--ptmod-auto-skill-muted-fg);
+  font-size: 11px;
+  font-weight: 600;
+}
+
+.ptmod-auto-skill-field-hint {
+  color: var(--ptmod-auto-skill-muted-fg);
+  font-size: 10.5px;
+}
+
+.ptmod-auto-skill-form-grid {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  padding: 9px 10px;
+  background: var(--ptmod-auto-skill-card);
+  border: 1px solid var(--ptmod-auto-skill-border);
+  border-radius: 8px;
+}
+
+.ptmod-auto-skill-form-actions {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  gap: 6px;
+}
+
+/* Cards and badges */
+.ptmod-auto-skill-card {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 0;
+  padding: 9px 10px;
+  background: var(--ptmod-auto-skill-card);
+  border: 1px solid var(--ptmod-auto-skill-border);
+  border-radius: 8px;
+}
+
+.ptmod-auto-skill-card-header {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 4px 8px;
+  min-width: 0;
+}
+
+.ptmod-auto-skill-card-title {
+  flex: 1 1 140px;
+  min-width: 0;
+  margin: 0;
+  font-size: 13px;
+  font-weight: 700;
+  line-height: 1.35;
+  overflow-wrap: anywhere;
+}
+
+.ptmod-auto-skill-card-badges {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px;
+}
+
+.ptmod-auto-skill-card-meta {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 2px 8px;
+  color: var(--ptmod-auto-skill-muted-fg);
+  font-size: 10.5px;
+  overflow-wrap: anywhere;
+}
+
+.ptmod-auto-skill-card-summary {
+  margin: 0;
+  font-size: 12px;
+  overflow-wrap: anywhere;
+}
+
+.ptmod-auto-skill-card-code {
+  margin: 0;
+  max-height: 132px;
+  padding: 5px 7px;
+  overflow: auto;
+  background: var(--ptmod-auto-skill-secondary);
+  color: var(--ptmod-auto-skill-secondary-fg);
+  border-radius: 5px;
+  font-family: ui-monospace, "Cascadia Code", Consolas, "Courier New", monospace;
+  font-size: 11px;
+  line-height: 1.4;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.ptmod-auto-skill-card-section {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.ptmod-auto-skill-card-section-title {
+  color: var(--ptmod-auto-skill-muted-fg);
+  font-size: 10.5px;
+  font-weight: 700;
+  letter-spacing: 0.03em;
+}
+
+.ptmod-auto-skill-card-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 5px;
+}
+
+.ptmod-auto-skill-card-actions .ptmod-auto-skill-select {
+  flex: 1 1 150px;
+  width: auto;
+}
+
+.ptmod-auto-skill-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  max-width: 100%;
+  padding: 1px 6px;
+  background: var(--ptmod-auto-skill-secondary);
+  color: var(--ptmod-auto-skill-secondary-fg);
+  border: 1px solid var(--ptmod-auto-skill-border);
+  border-radius: 999px;
+  font-size: 10.5px;
+  font-weight: 600;
+  line-height: 1.5;
+  white-space: nowrap;
+}
+
+.ptmod-auto-skill-badge-primary {
+  color: var(--ptmod-auto-skill-primary);
+  border-color: var(--ptmod-auto-skill-primary);
+}
+
+.ptmod-auto-skill-badge-rule {
+  color: var(--ptmod-auto-skill-primary);
+  border-color: var(--ptmod-auto-skill-primary);
+}
+
+.ptmod-auto-skill-badge-skill {
+  color: var(--ptmod-auto-skill-success);
+  border-color: var(--ptmod-auto-skill-success);
+}
+
+.ptmod-auto-skill-badge-memory {
+  color: var(--ptmod-auto-skill-warning);
+  border-color: var(--ptmod-auto-skill-warning);
+}
+
+.ptmod-auto-skill-badge-ok {
+  color: var(--ptmod-auto-skill-success);
+  border-color: var(--ptmod-auto-skill-success);
+}
+
+.ptmod-auto-skill-badge-warn {
+  color: var(--ptmod-auto-skill-warning);
+  border-color: var(--ptmod-auto-skill-warning);
+}
+
+.ptmod-auto-skill-badge-danger {
+  color: var(--ptmod-auto-skill-error);
+  border-color: var(--ptmod-auto-skill-error);
+}
+
+.ptmod-auto-skill-badge-muted {
+  color: var(--ptmod-auto-skill-muted-fg);
+}
+
+/* Editor + preview */
+.ptmod-auto-skill-editor {
+  padding: 4px 8px;
+  background: var(--ptmod-auto-skill-sidebar);
+  border: 1px solid var(--ptmod-auto-skill-border);
+  border-radius: 6px;
+}
+
+.ptmod-auto-skill-editor-summary {
+  color: var(--ptmod-auto-skill-muted-fg);
+  font-size: 11.5px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.ptmod-auto-skill-editor-body {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding-top: 6px;
+}
+
+.ptmod-auto-skill-preview {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 0;
+  padding: 8px;
+  background: var(--ptmod-auto-skill-sidebar);
+  border: 1px solid var(--ptmod-auto-skill-border);
+  border-radius: 6px;
+}
+
+.ptmod-auto-skill-preview-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 6px;
+  min-width: 0;
+}
+
+.ptmod-auto-skill-preview-label {
+  color: var(--ptmod-auto-skill-muted-fg);
+  font-size: 10.5px;
+  font-weight: 700;
+}
+
+.ptmod-auto-skill-budget-impact-line {
+  padding: 4px 6px;
+  background: var(--ptmod-auto-skill-secondary);
+  border-left: 3px solid var(--ptmod-auto-skill-success);
+  border-radius: 4px;
+  font-size: 11.5px;
+  font-weight: 600;
+  overflow-wrap: anywhere;
+}
+
+.ptmod-auto-skill-budget-impact-line.ptmod-auto-skill-budget-warn {
+  border-left-color: var(--ptmod-auto-skill-warning);
+  color: var(--ptmod-auto-skill-warning);
+}
+
+.ptmod-auto-skill-budget-impact-line.ptmod-auto-skill-budget-danger {
+  border-left-color: var(--ptmod-auto-skill-error);
+  color: var(--ptmod-auto-skill-error);
+}
+
+.ptmod-auto-skill-warnings {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.ptmod-auto-skill-warning-item {
+  padding: 4px 6px;
+  background: var(--ptmod-auto-skill-secondary);
+  color: var(--ptmod-auto-skill-warning);
+  border-left: 3px solid var(--ptmod-auto-skill-warning);
+  border-radius: 4px;
+  font-size: 11px;
+  overflow-wrap: anywhere;
+}
+
+.ptmod-auto-skill-diff {
+  max-height: 260px;
+  overflow: auto;
+  background: var(--ptmod-auto-skill-bg);
+  border: 1px solid var(--ptmod-auto-skill-border);
+  border-radius: 6px;
+  font-family: ui-monospace, "Cascadia Code", Consolas, "Courier New", monospace;
+  font-size: 11px;
+  line-height: 1.5;
+}
+
+.ptmod-auto-skill-diff-line {
+  display: block;
+  min-width: max-content;
+  padding: 0 8px;
+  white-space: pre;
+}
+
+.ptmod-auto-skill-diff-meta {
+  background: var(--ptmod-auto-skill-secondary);
+  color: var(--ptmod-auto-skill-muted-fg);
+  font-weight: 700;
+}
+
+.ptmod-auto-skill-diff-hunk {
+  background: var(--ptmod-auto-skill-diff-hunk-bg);
+  color: var(--ptmod-auto-skill-diff-hunk-fg);
+  font-weight: 600;
+}
+
+.ptmod-auto-skill-diff-add {
+  background: var(--ptmod-auto-skill-diff-add-bg);
+  color: var(--ptmod-auto-skill-diff-add-fg);
+}
+
+.ptmod-auto-skill-diff-del {
+  background: var(--ptmod-auto-skill-diff-del-bg);
+  color: var(--ptmod-auto-skill-diff-del-fg);
+}
+
+.ptmod-auto-skill-diff-context {
+  color: var(--ptmod-auto-skill-fg);
+}
+
+.ptmod-auto-skill-code-inline {
+  display: inline-block;
+  max-width: 100%;
+  padding: 1px 4px;
+  background: var(--ptmod-auto-skill-secondary);
+  color: var(--ptmod-auto-skill-secondary-fg);
+  border-radius: 4px;
+  font-family: ui-monospace, "Cascadia Code", Consolas, "Courier New", monospace;
+  font-size: 11px;
+  overflow-wrap: anywhere;
+}
+
+.ptmod-auto-skill-muted-note {
+  margin: 0;
+  color: var(--ptmod-auto-skill-muted-fg);
+  font-size: 11.5px;
+  overflow-wrap: anywhere;
+}
+
+.ptmod-auto-skill-empty-state {
+  padding: 16px 10px;
+  background: var(--ptmod-auto-skill-card);
+  color: var(--ptmod-auto-skill-muted-fg);
+  border: 1px dashed var(--ptmod-auto-skill-border);
+  border-radius: 8px;
+  font-size: 12px;
+  text-align: center;
+}
+
+/* Lessons */
+.ptmod-auto-skill-tags {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+
+.ptmod-auto-skill-tag {
+  display: inline-flex;
+  align-items: center;
+  max-width: 100%;
+  padding: 1px 5px;
+  background: var(--ptmod-auto-skill-secondary);
+  color: var(--ptmod-auto-skill-secondary-fg);
+  border-radius: 4px;
+  font-family: ui-monospace, "Cascadia Code", Consolas, "Courier New", monospace;
+  font-size: 10.5px;
+  overflow-wrap: anywhere;
+}
+
+.ptmod-auto-skill-lesson-meta {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 2px 8px;
+  color: var(--ptmod-auto-skill-muted-fg);
+  font-size: 10.5px;
+  overflow-wrap: anywhere;
+}
+
+.ptmod-auto-skill-lesson-problem,
+.ptmod-auto-skill-lesson-solution {
+  margin: 0;
+  font-size: 12px;
+  overflow-wrap: anywhere;
+}
+
+.ptmod-auto-skill-target-path {
+  display: block;
+  color: var(--ptmod-auto-skill-muted-fg);
+  font-family: ui-monospace, "Cascadia Code", Consolas, "Courier New", monospace;
+  font-size: 10.5px;
+  overflow-wrap: anywhere;
+}
+
+/* Diagnostics */
+.ptmod-auto-skill-section {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  min-width: 0;
+  padding: 9px 10px;
+  background: var(--ptmod-auto-skill-card);
+  border: 1px solid var(--ptmod-auto-skill-border);
+  border-radius: 8px;
+}
+
+.ptmod-auto-skill-section-title {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 5px;
+  margin: 0;
+  font-size: 12.5px;
+  font-weight: 700;
+}
+
+.ptmod-auto-skill-section-note {
+  margin: 0;
+  color: var(--ptmod-auto-skill-muted-fg);
+  font-size: 11px;
+  overflow-wrap: anywhere;
+}
+
+.ptmod-auto-skill-budget-hero {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  padding: 8px;
+  background: var(--ptmod-auto-skill-sidebar);
+  border: 1px solid var(--ptmod-auto-skill-border);
+  border-radius: 6px;
+}
+
+.ptmod-auto-skill-budget-hero-top {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 2px 8px;
+}
+
+.ptmod-auto-skill-budget-hero-value {
+  font-size: 14px;
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+}
+
+.ptmod-auto-skill-budget-recommendation {
+  color: var(--ptmod-auto-skill-muted-fg);
+  font-size: 11.5px;
+  overflow-wrap: anywhere;
+}
+
+.ptmod-auto-skill-rule-list,
+.ptmod-auto-skill-provider-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.ptmod-auto-skill-rule-item,
+.ptmod-auto-skill-provider-item {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+  padding: 6px 8px;
+  background: var(--ptmod-auto-skill-bg);
+  border: 1px solid var(--ptmod-auto-skill-border);
+  border-radius: 6px;
+}
+
+.ptmod-auto-skill-rule-head,
+.ptmod-auto-skill-provider-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 6px;
+  min-width: 0;
+}
+
+.ptmod-auto-skill-rule-path {
+  flex: 1 1 120px;
+  min-width: 0;
+  font-family: ui-monospace, "Cascadia Code", Consolas, "Courier New", monospace;
+  font-size: 11.5px;
+  font-weight: 600;
+  overflow-wrap: anywhere;
+}
+
+.ptmod-auto-skill-rule-meta,
+.ptmod-auto-skill-provider-meta {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 2px 8px;
+  color: var(--ptmod-auto-skill-muted-fg);
+  font-size: 10.5px;
+  overflow-wrap: anywhere;
+}
+
+.ptmod-auto-skill-rule-refs {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px;
+}
+
+.ptmod-auto-skill-stats-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(92px, 1fr));
+  gap: 6px;
+}
+
+.ptmod-auto-skill-stat {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  min-width: 0;
+  padding: 6px 8px;
+  background: var(--ptmod-auto-skill-bg);
+  border: 1px solid var(--ptmod-auto-skill-border);
+  border-radius: 6px;
+}
+
+.ptmod-auto-skill-stat-label {
+  color: var(--ptmod-auto-skill-muted-fg);
+  font-size: 10.5px;
+}
+
+.ptmod-auto-skill-stat-value {
+  font-size: 14px;
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+}
+
+.ptmod-auto-skill-provider-name {
+  flex: 1 1 120px;
+  min-width: 0;
+  font-size: 12.5px;
+  font-weight: 700;
+  overflow-wrap: anywhere;
+}
+
+.ptmod-auto-skill-provider-models {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px;
+}
+
+.ptmod-auto-skill-provider-note {
+  margin: 0;
+  padding: 6px 8px;
+  background: var(--ptmod-auto-skill-secondary);
+  color: var(--ptmod-auto-skill-muted-fg);
+  border-radius: 5px;
+  font-size: 11px;
+  overflow-wrap: anywhere;
+}
+
+.ptmod-auto-skill-mono {
+  font-family: ui-monospace, "Cascadia Code", Consolas, "Courier New", monospace;
+  font-size: 11px;
+  overflow-wrap: anywhere;
+}
+
+.ptmod-auto-skill-chip {
+  display: inline-flex;
+  align-items: center;
+  max-width: 100%;
+  padding: 1px 5px;
+  background: var(--ptmod-auto-skill-secondary);
+  color: var(--ptmod-auto-skill-secondary-fg);
+  border: 1px solid var(--ptmod-auto-skill-border);
+  border-radius: 4px;
+  font-family: ui-monospace, "Cascadia Code", Consolas, "Courier New", monospace;
+  font-size: 10.5px;
+  overflow-wrap: anywhere;
+}
+
+@media (max-width: 380px) {
+  .ptmod-auto-skill-root {
+    padding: 8px 8px 14px;
+  }
+
+  .ptmod-auto-skill-topbar,
+  .ptmod-auto-skill-card,
+  .ptmod-auto-skill-section {
+    padding: 8px;
+  }
+
+  .ptmod-auto-skill-tab {
+    padding: 6px 2px;
+    font-size: 11px;
+  }
+
+  .ptmod-auto-skill-repo-controls {
+    flex-basis: 100%;
+  }
+
+  .ptmod-auto-skill-button {
+    padding: 4px 8px;
+  }
+}

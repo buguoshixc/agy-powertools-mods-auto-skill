@@ -14,6 +14,7 @@ import type {
   CandidateUpsertResult,
   IngestCursor,
   LessonInput,
+  LessonListOptions,
   LessonRecord,
   LessonSearchOptions,
   LessonSearchResult,
@@ -968,6 +969,28 @@ export class AutoSkillRepository {
         matchType,
       };
     });
+  }
+
+  listLessons(options: LessonListOptions = {}): LessonRecord[] {
+    const where: string[] = [];
+    const params: SqlParam[] = [];
+    const status = options.status ?? "active";
+    if (status !== "all") {
+      where.push("l.status = ?");
+      params.push(status);
+    }
+    if (options.tier) {
+      where.push("l.tier = ?");
+      params.push(options.tier);
+    }
+    this.appendRepoFilter(where, params, options.repoId, options.includeGlobal !== false, "l");
+    const limit = clampLimit(options.limit, 100, 1000);
+    const whereSql = where.length > 0 ? ` WHERE ${where.join(" AND ")}` : "";
+    params.push(limit);
+    return this.db
+      .prepare(`SELECT l.* FROM lessons l${whereSql} ORDER BY l.updated_at DESC, l.rowid DESC LIMIT ?`)
+      .all(...params)
+      .map(mapLessonRow);
   }
 
   insertAuditLog(input: AuditLogInput): AuditLogRecord {

@@ -175,6 +175,14 @@ export interface LessonSearchResult extends LessonRecord {
   matchType: "fts" | "like" | "fts+like";
 }
 
+export interface LessonListOptions {
+  repoId?: string;
+  tier?: LessonTier;
+  status?: LessonStatus | "all";
+  includeGlobal?: boolean;
+  limit?: number;
+}
+
 export interface AuditLogInput {
   repoId: string;
   action: string;

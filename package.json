@@ -13,7 +13,8 @@
     "typecheck": "tsc -p tsconfig.json --noEmit",
     "test": "node --experimental-test-isolation=none --test test/*.test.mjs",
     "install:plugin": "node scripts/install.mjs",
-    "uninstall:plugin": "node scripts/uninstall.mjs"
+    "uninstall:plugin": "node scripts/uninstall.mjs",
+    "pack:release": "node scripts/pack-release.mjs"
   },
   "devDependencies": {
     "@types/node": "^26.6.12",

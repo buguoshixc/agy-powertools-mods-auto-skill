@@ -219,6 +219,7 @@ function assertNoSymlinkAlongPath(repoRoot: string, targetAbsolutePath: string):
 }
 
 function assertSafeTarget(repoRoot: string, target: ResolvedTarget): void {
+  assertNoSymlinkAlongPath(repoRoot, target.absolutePath);
   if (!isPathWithinRoot(repoRoot, target.absolutePath)) {
     throw new Error(`Refusing to write outside repository root: ${target.relativePath}`);
   }
@@ -229,7 +230,6 @@ function assertSafeTarget(repoRoot: string, target: ResolvedTarget): void {
   ) {
     throw new Error(`Refusing to write to forbidden target path: ${target.relativePath}`);
   }
-  assertNoSymlinkAlongPath(repoRoot, target.absolutePath);
 }
 
 function resolveTarget(

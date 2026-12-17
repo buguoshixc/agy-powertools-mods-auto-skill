@@ -3,6 +3,7 @@
 `agy-powertools-mods-auto-skill` 是面向 **Antigravity 2.0** 与 **Agy Powertools** 的零配置经验沉淀插件：在本地自动捕获踩坑与修复循环、用户纠正、多步工作流，按 **Rule → Progressive Skill → Local SQLite FTS5 Memory** 三层蒸馏，并始终把「是否写入仓库文件」的决定权留给用户。
 
 - 插件 ID：`agy-powertools-mods-auto-skill`
+- 仓库地址：https://github.com/buguoshixc/agy-powertools-mods-auto-skill
 - 版本：`0.1.0`（Phase 1）
 - 运行环境：Node.js `>= 22.13.0`（使用内置 `node:sqlite` / FTS5，**零第三方运行时依赖**）
 - 许可证：MIT

@@ -2,7 +2,7 @@
   "name": "agy-powertools-mods-auto-skill",
   "displayName": "Auto-Skill (Powertools Mod)",
   "version": "0.1.0",
-  "author": "agy-powertools-community",
+  "author": "buguoshixc",
   "description": "Zero-config pitfall capture, tiered Rule/Skill distillation, and local FTS5 lesson memory for Antigravity 2.0.",
   "logo": "assets/logo.svg",
   "suggestedPrompts": [
@@ -10,6 +10,6 @@
     "Check this repository's AGENTS.md and rules context budget",
     "Record a reusable troubleshooting lesson into local memory"
   ],
-  "homepage": "https://github.com/agy-powertools-community/agy-powertools-mods-auto-skill",
-  "repository": "https://github.com/agy-powertools-community/agy-powertools-mods-auto-skill"
+  "homepage": "https://github.com/buguoshixc/agy-powertools-mods-auto-skill",
+  "repository": "https://github.com/buguoshixc/agy-powertools-mods-auto-skill"
 }

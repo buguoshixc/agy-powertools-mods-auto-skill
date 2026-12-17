@@ -1,0 +1,24 @@
+{
+  "agy-powertools-mods-auto-skill/capture": {
+    "enabled": true,
+    "PostToolUse": [
+      {
+        "matcher": "*",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node ./dist/hooks/entry.js PostToolUse",
+            "timeout": 5
+          }
+        ]
+      }
+    ],
+    "Stop": [
+      {
+        "type": "command",
+        "command": "node ./dist/hooks/entry.js Stop",
+        "timeout": 5
+      }
+    ]
+  }
+}

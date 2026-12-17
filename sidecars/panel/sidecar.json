@@ -1,0 +1,24 @@
+{
+  "command": "node",
+  "args": ["main.mjs"],
+  "env": {
+    "NODE_USE_ENV_PROXY": "0"
+  },
+  "restart_policy": "always",
+  "display_name": "Auto-Skill",
+  "description": "Review captured pitfalls, inspect Rule context budget, and promote lessons into .agents/rules, .agents/skills, or local FTS5 memory.",
+  "has_web_ui": true,
+  "agent_permissions": {
+    "allows_user_interactions": false
+  },
+  "ui_config": {
+    "display_name": "Auto-Skill",
+    "views": [
+      {
+        "path": "/",
+        "entrypoint": "SIDECAR_UI_ENTRYPOINT_AUX_PANE",
+        "title": "Auto-Skill"
+      }
+    ]
+  }
+}

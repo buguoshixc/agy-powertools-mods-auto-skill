@@ -1,0 +1,11 @@
+{
+  "mcpServers": {
+    "auto-skill": {
+      "command": "node",
+      "args": ["${PLUGIN_ROOT}/dist/mcp/server.js", "--data-dir=${PLUGIN_DATA}"],
+      "env": {
+        "NODE_USE_ENV_PROXY": "0"
+      }
+    }
+  }
+}

@@ -1,0 +1,27 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="128" height="128" role="img" aria-labelledby="title desc">
+  <title id="title">Auto-Skill</title>
+  <desc id="desc">An amber spark rising above an open book with layered teal and indigo covers.</desc>
+
+  <!-- Layered book and skill stack -->
+  <path d="M64 58C51 50 33 47 14 50v45c19-3 37 0 50 9 13-9 31-12 50-9V50c-19-3-37 0-50 8Z" fill="#6366F1"/>
+  <path d="M64 53C52 46 36 43 19 46v41c17-3 33 0 45 8 12-8 28-11 45-8V46c-17-3-33 0-45 7Z" fill="#0D9488"/>
+  <path d="M64 51C54 45 40 42 24 45v39c16-3 30 0 40 7 10-7 24-10 40-7V45c-16-3-30 0-40 6Z" fill="#EEF2FF" stroke="#4338CA" stroke-width="2" stroke-linejoin="round"/>
+  <path d="M64 51v40" fill="none" stroke="#4338CA" stroke-width="2" stroke-linecap="round"/>
+
+  <!-- Lesson lines -->
+  <g fill="none" stroke="#0F766E" stroke-width="3.5" stroke-linecap="round">
+    <path d="M34 60c6-2 13-2 20 0"/>
+    <path d="M34 69c6-2 12-2 18 0"/>
+    <path d="M34 78c4-1.6 9-1.6 13 0"/>
+    <path d="M94 60c-6-2-13-2-20 0"/>
+    <path d="M94 69c-6-2-12-2-18 0"/>
+    <path d="M94 78c-4-1.6-9-1.6-13 0"/>
+  </g>
+
+  <!-- Bookmark ribbon -->
+  <path d="M59.5 87h9v24l-4.5-5.5-4.5 5.5V87Z" fill="#F59E0B" stroke="#78350F" stroke-width="2" stroke-linejoin="round"/>
+
+  <!-- Sparks -->
+  <path d="M96 13l3.4 11.6L111 28l-11.6 3.4L96 43l-3.4-11.6L81 28l11.6-3.4L96 13Z" fill="#F59E0B" stroke="#78350F" stroke-width="2.2" stroke-linejoin="round"/>
+  <path d="M30 23l1.5 5.5L37 30l-5.5 1.5L30 37l-1.5-5.5L23 30l5.5-1.5L30 23Z" fill="#14B8A6" stroke="#134E4A" stroke-width="1.6" stroke-linejoin="round"/>
+</svg>

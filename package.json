@@ -1,0 +1,22 @@
+{
+  "name": "agy-powertools-mods-auto-skill",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Zero-config lesson distillation and progressive Skill growth companion plugin for Antigravity 2.0 & Agy Powertools.",
+  "license": "MIT",
+  "engines": {
+    "node": ">=22.13.0"
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.json && node scripts/copy-ui-assets.mjs",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "test": "node --test test/*.test.mjs",
+    "install:plugin": "node scripts/install.mjs",
+    "uninstall:plugin": "node scripts/uninstall.mjs"
+  },
+  "devDependencies": {
+    "@types/node": "^26.6.12",
+    "typescript": "^7.0.2"
+  }
+}

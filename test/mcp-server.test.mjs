@@ -3,6 +3,7 @@ import {
   existsSync,
   mkdirSync,
   mkdtempSync,
+  readFileSync,
   readdirSync,
   rmSync,
   writeFileSync,
@@ -261,13 +262,28 @@ describe("mcp: stdio protocol and tool discovery", () => {
     assert.equal(tools.length, 3);
     assert.deepEqual(
       tools.map((tool) => tool.name),
-      ["search_lessons", "record_lesson", "list_repo_rules_budget"],
+      ["search_lessons", "record_lesson", "get_rules_budget"],
     );
+    const pluginManifest = JSON.parse(
+      readFileSync(new URL("../plugin.json", import.meta.url), "utf8"),
+    );
+    const mcpConfig = JSON.parse(
+      readFileSync(new URL("../mcp_config.json", import.meta.url), "utf8"),
+    );
+    const serverNames = Object.keys(mcpConfig.mcpServers ?? {});
+    assert.ok(serverNames.length >= 1);
     for (const tool of tools) {
       assert.equal(typeof tool.description, "string");
       assert.ok(tool.description.length > 0);
       assert.equal(tool.inputSchema.type, "object");
       assert.equal(tool.inputSchema.additionalProperties, false);
+      for (const serverName of serverNames) {
+        const fullName = `mcp_${pluginManifest.name}_${serverName}_${tool.name}`;
+        assert.ok(
+          fullName.length <= 64,
+          `Antigravity namespaced MCP tool name exceeds 64 chars (${fullName.length}): ${fullName}`,
+        );
+      }
     }
     const byName = new Map(tools.map((tool) => [tool.name, tool]));
     assert.deepEqual(byName.get("search_lessons").inputSchema.required, ["query"]);
@@ -293,7 +309,7 @@ describe("mcp: stdio protocol and tool discovery", () => {
       "skill",
       "memory",
     ]);
-    assert.deepEqual(byName.get("list_repo_rules_budget").inputSchema.required, [
+    assert.deepEqual(byName.get("get_rules_budget").inputSchema.required, [
       "repoPath",
     ]);
 
@@ -686,7 +702,7 @@ describe("mcp: record_lesson and search_lessons", () => {
   });
 });
 
-describe("mcp: list_repo_rules_budget", () => {
+describe("mcp: get_rules_budget", () => {
   test("returns full budget breakdown, include refs, and downgrade suggestions", async (t) => {
     const env = setupMcpEnv("budget-tool");
     const agentsContent = "# Agents\n";
@@ -704,7 +720,7 @@ describe("mcp: list_repo_rules_budget", () => {
       defaultRepoPath: env.repo,
     });
 
-    const withGlobal = await harness.callTool("list_repo_rules_budget", {
+    const withGlobal = await harness.callTool("get_rules_budget", {
       repoPath: env.repo,
     });
     assert.equal(withGlobal.result.isError, undefined);
@@ -744,7 +760,7 @@ describe("mcp: list_repo_rules_budget", () => {
     assert.ok(report.suggestions.length >= 1);
     assert.deepEqual(report.downgradeSuggestions, report.suggestions);
 
-    const withoutGlobal = await harness.callTool("list_repo_rules_budget", {
+    const withoutGlobal = await harness.callTool("get_rules_budget", {
       repoPath: env.repo,
       includeGlobal: false,
     });
@@ -754,7 +770,7 @@ describe("mcp: list_repo_rules_budget", () => {
 
     const overRepo = nextDir("budget-tool-over");
     writeText(join(overRepo, ".agents", "rules", "huge.md"), "a".repeat(24_001));
-    const overBudget = await harness.callTool("list_repo_rules_budget", {
+    const overBudget = await harness.callTool("get_rules_budget", {
       repoPath: overRepo,
       includeGlobal: false,
     });
@@ -770,14 +786,14 @@ describe("mcp: list_repo_rules_budget", () => {
       ),
     );
 
-    const missingRepo = await harness.callTool("list_repo_rules_budget", {
+    const missingRepo = await harness.callTool("get_rules_budget", {
       repoPath: join(tempRoot, "does-not-exist-repo"),
     });
     assert.equal(missingRepo.result.isError, true);
     assert.match(missingRepo.json.error, /does not exist/i);
 
     const missingArg = await harness.sendRequest("tools/call", {
-      name: "list_repo_rules_budget",
+      name: "get_rules_budget",
       arguments: {},
     });
     assert.equal(missingArg.error.code, MCP_ERROR_CODES.INVALID_PARAMS);

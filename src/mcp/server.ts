@@ -122,8 +122,8 @@ const RECORD_LESSON_TOOL: McpToolDefinition = {
   },
 };
 
-const LIST_REPO_RULES_BUDGET_TOOL: McpToolDefinition = {
-  name: "list_repo_rules_budget",
+const GET_RULES_BUDGET_TOOL: McpToolDefinition = {
+  name: "get_rules_budget",
   description:
     "Scan workspace and global rule files read-only and report byte sizes, estimated tokens, @[label](path) includes, budget warnings, and downgrade suggestions.",
   inputSchema: {
@@ -237,7 +237,7 @@ export function createAutoSkillMcpServer(
       errorOutput: opts.errorOutput,
       serverInfo: { name: PLUGIN_ID, version: PLUGIN_VERSION },
       instructions:
-        "Auto-Skill lesson server. Use search_lessons before starting tasks, record_lesson for reusable pitfalls (rule/skill entries are queued for Sidecar approval and never written silently), and list_repo_rules_budget to inspect rule context usage.",
+        "Auto-Skill lesson server. Use search_lessons before starting tasks, record_lesson for reusable pitfalls (rule/skill entries are queued for Sidecar approval and never written silently), and get_rules_budget to inspect rule context usage.",
       onClose: closeDatabase,
     },
     dbHandle,
@@ -408,7 +408,7 @@ export function createAutoSkillMcpServer(
     }
   });
 
-  server.registerTool(LIST_REPO_RULES_BUDGET_TOOL, async (args) => {
+  server.registerTool(GET_RULES_BUDGET_TOOL, async (args) => {
     try {
       const repoPath = typeof args.repoPath === "string" ? args.repoPath : "";
       const includeGlobal = typeof args.includeGlobal === "boolean" ? args.includeGlobal : true;

@@ -387,6 +387,86 @@ function buildInstructions({ dryRun, installDir, dataDir, nodePath, wslHint }) {
   return lines;
 }
 
+function listRelativeFilesNoSymlinks(rootDir, prefix = "") {
+  const results = [];
+  const entries = readdirSync(rootDir, { withFileTypes: true }).sort((a, b) =>
+    a.name.localeCompare(b.name),
+  );
+  for (const entry of entries) {
+    const abs = join(rootDir, entry.name);
+    const stat = lstatSync(abs);
+    const rel = prefix ? `${prefix}/${entry.name}` : entry.name;
+    if (stat.isSymbolicLink()) {
+      throw new Error(`Refusing to modify symbolic link inside install directory: ${abs}`);
+    }
+    if (stat.isDirectory()) {
+      results.push(...listRelativeFilesNoSymlinks(abs, rel));
+    } else if (stat.isFile()) {
+      results.push(rel);
+    }
+  }
+  return results;
+}
+
+function pruneEmptySubdirectories(rootDir, isRoot = true) {
+  const entries = readdirSync(rootDir, { withFileTypes: true });
+  for (const entry of entries) {
+    const abs = join(rootDir, entry.name);
+    const stat = lstatSync(abs);
+    if (!stat.isSymbolicLink() && stat.isDirectory()) {
+      pruneEmptySubdirectories(abs, false);
+    }
+  }
+  if (!isRoot && readdirSync(rootDir).length === 0) {
+    try {
+      rmSync(rootDir, { recursive: true, force: true });
+    } catch {
+      // Ignore busy/locked directory (e.g. active Sidecar cwd on Windows).
+    }
+  }
+}
+
+function syncDirectoryInPlace(stagingDir, installDir, plannedFiles) {
+  const rootStat = lstatSync(installDir);
+  if (rootStat.isSymbolicLink() || !rootStat.isDirectory()) {
+    throw new Error(`Refusing in-place sync into non-directory target: ${installDir}`);
+  }
+  const plannedSet = new Set(plannedFiles);
+  for (const rel of plannedFiles) {
+    const parts = rel.split("/");
+    let cur = installDir;
+    for (let i = 0; i < parts.length - 1; i += 1) {
+      cur = join(cur, parts[i]);
+      const st = tryLstat(cur);
+      if (st) {
+        if (st.isSymbolicLink() || !st.isDirectory()) {
+          throw new Error(`Refusing in-place sync through unsafe path: ${cur}`);
+        }
+      } else {
+        mkdirSync(cur);
+      }
+    }
+    const dest = join(installDir, ...parts);
+    const destStat = tryLstat(dest);
+    if (destStat && (destStat.isSymbolicLink() || destStat.isDirectory())) {
+      throw new Error(`Refusing in-place sync onto unsafe file target: ${dest}`);
+    }
+    copyFileSync(join(stagingDir, ...parts), dest);
+  }
+  const existingFiles = listRelativeFilesNoSymlinks(installDir);
+  for (const rel of existingFiles) {
+    if (!plannedSet.has(rel)) {
+      rmSync(join(installDir, ...rel.split("/")), { force: true });
+    }
+  }
+  pruneEmptySubdirectories(installDir, true);
+}
+
+function isBusyRenameError(error) {
+  const code = error && typeof error === "object" && "code" in error ? error.code : "";
+  return code === "EBUSY" || code === "EPERM" || code === "EACCES";
+}
+
 function verifyStagedBundle(stagingDir) {
   const stagedPluginJson = join(stagingDir, "plugin.json");
   const pluginStats = lstatSync(stagedPluginJson);
@@ -579,26 +659,44 @@ async function installPlugin(opts = {}) {
     verifyStagedBundle(stagingDir);
 
     assertSafeDirectoryTarget(pluginsRoot, installDir, "install plugin");
+    let syncedInPlace = false;
     if (tryLstat(installDir)) {
       backupDir = join(pluginsRoot, `.${PLUGIN_ID}.backup-${token}`);
-      renameSync(installDir, backupDir);
+      try {
+        renameSync(installDir, backupDir);
+      } catch (error) {
+        backupDir = null;
+        if (process.platform === "win32" && isBusyRenameError(error)) {
+          syncDirectoryInPlace(stagingDir, installDir, plannedFiles);
+          syncedInPlace = true;
+          warnings.push(
+            "Updated plugin files in place because the install directory was locked by a running process (e.g. Sidecar). Reload or toggle the plugin if needed to pick up updated runtime code.",
+          );
+        } else {
+          throw error;
+        }
+      }
     }
-    try {
-      renameSync(stagingDir, installDir);
-    } catch (error) {
-      if (backupDir && !tryLstat(installDir) && tryLstat(backupDir)) {
-        renameSync(backupDir, installDir);
+    if (syncedInPlace) {
+      rmSync(stagingDir, { recursive: true, force: true });
+    } else {
+      try {
+        renameSync(stagingDir, installDir);
+      } catch (error) {
+        if (backupDir && !tryLstat(installDir) && tryLstat(backupDir)) {
+          renameSync(backupDir, installDir);
+          backupDir = null;
+        }
+        throw error;
+      }
+      if (backupDir) {
+        try {
+          rmSync(backupDir, { recursive: true, force: true });
+        } catch {
+          warnings.push(`Installed successfully, but failed to remove backup directory: ${backupDir}`);
+        }
         backupDir = null;
       }
-      throw error;
-    }
-    if (backupDir) {
-      try {
-        rmSync(backupDir, { recursive: true, force: true });
-      } catch {
-        warnings.push(`Installed successfully, but failed to remove backup directory: ${backupDir}`);
-      }
-      backupDir = null;
     }
   } catch (error) {
     if (backupDir) {

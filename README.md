@@ -17,7 +17,7 @@ Auto-Skill 由四个本地组件协作组成，全部只依赖 Node.js 内置模
 | 组件 | 入口 | 职责 |
 | --- | --- | --- |
 | Hooks | `dist/hooks/entry.js` | 接收 `PostToolUse` / `Stop` 事件，仅做轻量截断并追加到本地 Spool，保持在 20ms 内、失败开放（fail-open） |
-| MCP Server（`auto-skill`） | `dist/mcp/server.js` | 通过 stdio 暴露 `search_lessons`、`record_lesson`、`list_repo_rules_budget` |
+| MCP Server（`auto-skill`） | `dist/mcp/server.js` | 通过 stdio 暴露 `search_lessons`、`record_lesson`、`get_rules_budget` |
 | Sidecar Panel | `sidecars/panel/main.mjs` → `dist/sidecar/server.js` | 本地回环 HTTP 服务 + Aux Pane Web UI：排空 Spool、审阅候选、预览 Diff、落盘 Rule/Skill、管理 Memory 与 Rule 预算 |
 | Sniffer / Storage / Writer | `dist/sniffer/*`、`dist/storage/*`、`dist/writer/*` | 增量读取 transcript、启发式识别信号、SQLite FTS5 检索与审计、安全原子写入与备份 |
 
@@ -49,7 +49,7 @@ Antigravity 2.0 任务执行
 关键机制：
 
 - **三类信号识别**：`error_fix_loop`（报错 → 修复 → 验证通过）、`user_correction`（中英文纠正线索 + 具体技术实体）、`multi_step_workflow`（`NO_TOOL_CALL` 收尾且包含多步编辑/命令/验证或用户显式要求沉淀）。每次会话最多产生 3 条候选，并按指纹去重合并、支持冷却时间与已忽略抑制。
-- **Rule 预算守护**：`list_repo_rules_budget` 与 Sidecar「预算与诊断」只读扫描工作区与全局规则文件，估算 CJK 感知 token 数，解析 `@[label](path)` include 引用，并在写入前模拟预算影响、给出降级建议。
+- **Rule 预算守护**：`get_rules_budget` 与 Sidecar「预算与诊断」只读扫描工作区与全局规则文件，估算 CJK 感知 token 数，解析 `@[label](path)` include 引用，并在写入前模拟预算影响、给出降级建议。
 - **可审计**：所有落盘操作写入 SQLite `audit_log`，覆盖已有文件前自动备份到 `<plugin_data>/backups/<repoId>/`。
 
 ---
@@ -156,9 +156,9 @@ node scripts/install.mjs --home <dir> --node <node 可执行文件路径> --dry-
 | --- | --- | --- | --- |
 | `search_lessons` | `query` | `repoPath`、`tier`（`rule`/`skill`/`memory`）、`includeGlobal`（默认 `true`）、`limit`（1–50，默认 10） | 在当前仓库 + 全局作用域检索活跃经验；英文走 FTS5 BM25，中文/CJK 自动走 `LIKE` 子串加权回退，仓库内经验优先；返回结果会累加 `hitCount` 并记录 `lastHitAt` |
 | `record_lesson` | `title`、`problem`、`solution` | `errorSignature`、`tags`、`repoPath`、`tier` | 写入前统一脱敏。`tier` 省略或为 `memory` 时直接写入本地 SQLite Tier 3；`rule` / `skill` 只创建待审候选（`writtenToDisk: false`），必须在 Sidecar 面板人工预览并确认后才会落盘 |
-| `list_repo_rules_budget` | `repoPath` | `includeGlobal`（默认 `true`） | 只读扫描工作区与全局规则文件，返回每个文件的字节数、估算 tokens、是否超过 24 KB、`@[label](path)` include 引用，以及聚合 20k token 预算占用、告警状态与降级建议 |
+| `get_rules_budget` | `repoPath` | `includeGlobal`（默认 `true`） | 只读扫描工作区与全局规则文件，返回每个文件的字节数、估算 tokens、是否超过 24 KB、`@[label](path)` include 引用，以及聚合 20k token 预算占用、告警状态与降级建议 |
 
-说明：`list_repo_rules_budget` 扫描的工作区文件包括 `AGENTS.md`、`GEMINI.md`、`.agents/rules/*.md`、`.agent/rules/*.md` 以及最多 3 层子目录中的 `AGENTS.md` / `GEMINI.md`（跳过 `node_modules`、`.git`、`dist`、`.venv`，不跟随目录符号链接）；全局范围包括 `~/.gemini/config/AGENTS.md`、`GEMINI.md` 与 `rules/*.md`。
+说明：`get_rules_budget` 扫描的工作区文件包括 `AGENTS.md`、`GEMINI.md`、`.agents/rules/*.md`、`.agent/rules/*.md` 以及最多 3 层子目录中的 `AGENTS.md` / `GEMINI.md`（跳过 `node_modules`、`.git`、`dist`、`.venv`，不跟随目录符号链接）；全局范围包括 `~/.gemini/config/AGENTS.md`、`GEMINI.md` 与 `rules/*.md`。
 
 ---
 
@@ -292,7 +292,7 @@ npm run build && npm run install:plugin
 
 The installer validates Node `>= 22.13.0`, required `dist/` outputs, `plugin.json` (`<= 32 KiB` regular file), and target path containment (no symlink/junction escapes). It copies a clean bundle to `~/.gemini/config/plugins/agy-powertools-mods-auto-skill`, pins the absolute Node executable into installed `hooks.json`, `mcp_config.json`, and `sidecars/panel/sidecar.json`, writes a minimal runtime `package.json`, and creates `<home>/.gemini/antigravity/plugin_data/agy-powertools-mods-auto-skill`. Re-installs are idempotent. Then open **Antigravity 2.0 → Customizations → Plugins / Companion**, enable **Auto-Skill (Powertools Mod)**, and open the Sidecar Aux Pane — no need to close or restart Antigravity.
 
-**MCP tools (`auto-skill`, stdio):** `search_lessons` (FTS5 + CJK fallback recall, increments hit counts), `record_lesson` (memory written directly to SQLite; rule/skill become pending candidates requiring Sidecar approval), and `list_repo_rules_budget` (read-only rule context budget, include refs, and downgrade suggestions).
+**MCP tools (`auto-skill`, stdio):** `search_lessons` (FTS5 + CJK fallback recall, increments hit counts), `record_lesson` (memory written directly to SQLite; rule/skill become pending candidates requiring Sidecar approval), and `get_rules_budget` (read-only rule context budget, include refs, and downgrade suggestions).
 
 **Transparency & security:** Phase 1 makes **zero outbound network connections**. Local reads are limited to hook stdin payloads, the transcript JSONL path supplied by the host, repository/global rule files, optional host Sidecar preload, and read-only non-secret metadata from `~/.gemini/antigravity/plugin_data/agy-powertools/ai-providers.json`. Local writes go only to the plugin install directory (install/uninstall) and the plugin data directory (`spool/`, `auto-skill.db`, `backups/`); repository files are written **only after explicit user approval** in the Sidecar panel, with backup, atomic rename, and secret redaction. The plugin never reads or modifies `app.asar`, never modifies `agy-powertools/` plugin files, `~/.gemini/config/config.json`, or the OS keyring, and never closes or restarts Antigravity. See `plugin.json` (`<= 32 KiB`, allowed Antigravity fields only) and `hooks.json` / `mcp_config.json` / `sidecar.json` for the exact registrations.
 

@@ -18,6 +18,7 @@ import { fileURLToPath } from "node:url";
 
 const PLUGIN_ID = "agy-powertools-mods-auto-skill";
 const MAX_PLUGIN_JSON_BYTES = 32 * 1024;
+const MAX_RULES_AGENTS_MD_BYTES = 2048;
 const REQUIRED_BUILD_OUTPUTS = [
   "dist/hooks/entry.js",
   "dist/mcp/server.js",
@@ -28,6 +29,7 @@ const REQUIRED_SOURCE_FILES = [
   "plugin.json",
   "hooks.json",
   "mcp_config.json",
+  "rules/AGENTS.md",
   "LICENSE",
   "sidecars/panel/main.mjs",
   "sidecars/panel/sidecar.json",
@@ -378,7 +380,7 @@ function buildInstructions({ dryRun, installDir, dataDir, nodePath, wslHint }) {
     '  2. Enable "Auto-Skill (Powertools Mod)" if it is not enabled yet.',
     "  3. Open the Auto-Skill Sidecar panel (Aux Pane) to review captured candidates and lessons.",
     "  4. Run a task or click Sync in the panel to drain spooled hook events.",
-    "Hooks, the auto-skill MCP server, and the Sidecar were registered by this plugin; all run locally with zero outbound network in Phase 1.",
+    "Plugin rules (rules/AGENTS.md), Hooks, the auto-skill MCP server, and the Sidecar were registered by this plugin; all run locally with zero outbound network in Phase 1.",
   ];
   if (wslHint) lines.push(`WSL2 hint: ${wslHint}`);
   lines.push(
@@ -476,6 +478,19 @@ function verifyStagedBundle(stagingDir) {
   if (pluginStats.size > MAX_PLUGIN_JSON_BYTES) {
     throw new Error(
       `plugin.json exceeds the ${MAX_PLUGIN_JSON_BYTES}-byte (32 KiB) limit (${pluginStats.size} bytes)`,
+    );
+  }
+  const stagedRulesAgentsMd = join(stagingDir, "rules", "AGENTS.md");
+  const rulesStats = lstatSync(stagedRulesAgentsMd);
+  if (rulesStats.isSymbolicLink() || !rulesStats.isFile()) {
+    throw new Error("Installed rules/AGENTS.md is not a regular file");
+  }
+  if (rulesStats.size === 0) {
+    throw new Error("Installed rules/AGENTS.md must not be empty");
+  }
+  if (rulesStats.size > MAX_RULES_AGENTS_MD_BYTES) {
+    throw new Error(
+      `rules/AGENTS.md exceeds the ${MAX_RULES_AGENTS_MD_BYTES}-byte (2 KiB) limit (${rulesStats.size} bytes)`,
     );
   }
   for (const rel of REQUIRED_BUILD_OUTPUTS) {
@@ -595,6 +610,7 @@ async function installPlugin(opts = {}) {
   if (tryLstat(join(sourceDir, "assets"))) {
     sourceFilesToCopy.push(...inspectSourceTree(sourceDir, "assets"));
   }
+  sourceFilesToCopy.push(...inspectSourceTree(sourceDir, "rules"));
   sourceFilesToCopy.push(...inspectSourceTree(sourceDir, "dist"));
   sourceFilesToCopy.push("sidecars/panel/main.mjs");
   const copiedRelativeFiles = [...new Set(sourceFilesToCopy)].sort();

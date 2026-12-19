@@ -42,6 +42,7 @@ const copyTargets = [
   "LICENSE",
   "README.md",
   "assets",
+  "rules",
   "dist",
   "sidecars",
 ];

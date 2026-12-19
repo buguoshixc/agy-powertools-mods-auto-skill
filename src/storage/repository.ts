@@ -260,6 +260,24 @@ interface SearchAccumulator {
   like: boolean;
 }
 
+export interface RevisionSnapshot {
+  reposCount: number;
+  reposLastSeen: string;
+  candidatesCount: number;
+  pendingCandidates: number;
+  candidatesUpdatedAt: string;
+  candidatesOccurrenceSum: number;
+  lessonsCount: number;
+  activeLessons: number;
+  lessonsMaxRowid: number;
+  lessonsUpdatedAt: string;
+  lessonsHitSum: number;
+  auditCount: number;
+  auditMaxId: number;
+  toolEventsCount: number;
+  toolEventsMaxId: number;
+}
+
 export class AutoSkillRepository {
   constructor(private readonly db: DatabaseSync) {}
 
@@ -1055,6 +1073,65 @@ export class AutoSkillRepository {
         repoParams,
       ),
       auditLogs: this.countRows("SELECT COUNT(*) AS c FROM audit_log" + repoWhere, repoParams),
+    };
+  }
+
+  getRevisionSnapshot(): RevisionSnapshot {
+    const row = this.db
+      .prepare(
+        `SELECT
+           (SELECT COUNT(*) FROM repos) AS repos_count,
+           (SELECT COALESCE(MAX(last_seen_at), '') FROM repos) AS repos_last_seen,
+           (SELECT COUNT(*) FROM candidates) AS candidates_count,
+           (SELECT COUNT(*) FROM candidates WHERE status = 'pending') AS pending_candidates,
+           (SELECT COALESCE(MAX(updated_at), '') FROM candidates) AS candidates_updated_at,
+           (SELECT COALESCE(SUM(occurrence_count), 0) FROM candidates) AS candidates_occurrence_sum,
+           (SELECT COUNT(*) FROM lessons) AS lessons_count,
+           (SELECT COUNT(*) FROM lessons WHERE status = 'active') AS active_lessons,
+           (SELECT COALESCE(MAX(rowid), 0) FROM lessons) AS lessons_max_rowid,
+           (SELECT COALESCE(MAX(updated_at), '') FROM lessons) AS lessons_updated_at,
+           (SELECT COALESCE(SUM(hit_count), 0) FROM lessons) AS lessons_hit_sum,
+           (SELECT COUNT(*) FROM audit_log) AS audit_count,
+           (SELECT COALESCE(MAX(id), 0) FROM audit_log) AS audit_max_id,
+           (SELECT COUNT(*) FROM tool_events) AS tool_events_count,
+           (SELECT COALESCE(MAX(id), 0) FROM tool_events) AS tool_events_max_id`,
+      )
+      .get();
+    if (!row) {
+      return {
+        reposCount: 0,
+        reposLastSeen: "",
+        candidatesCount: 0,
+        pendingCandidates: 0,
+        candidatesUpdatedAt: "",
+        candidatesOccurrenceSum: 0,
+        lessonsCount: 0,
+        activeLessons: 0,
+        lessonsMaxRowid: 0,
+        lessonsUpdatedAt: "",
+        lessonsHitSum: 0,
+        auditCount: 0,
+        auditMaxId: 0,
+        toolEventsCount: 0,
+        toolEventsMaxId: 0,
+      };
+    }
+    return {
+      reposCount: rowNumber(row, "repos_count"),
+      reposLastSeen: rowString(row, "repos_last_seen"),
+      candidatesCount: rowNumber(row, "candidates_count"),
+      pendingCandidates: rowNumber(row, "pending_candidates"),
+      candidatesUpdatedAt: rowString(row, "candidates_updated_at"),
+      candidatesOccurrenceSum: rowNumber(row, "candidates_occurrence_sum"),
+      lessonsCount: rowNumber(row, "lessons_count"),
+      activeLessons: rowNumber(row, "active_lessons"),
+      lessonsMaxRowid: rowNumber(row, "lessons_max_rowid"),
+      lessonsUpdatedAt: rowString(row, "lessons_updated_at"),
+      lessonsHitSum: rowNumber(row, "lessons_hit_sum"),
+      auditCount: rowNumber(row, "audit_count"),
+      auditMaxId: rowNumber(row, "audit_max_id"),
+      toolEventsCount: rowNumber(row, "tool_events_count"),
+      toolEventsMaxId: rowNumber(row, "tool_events_max_id"),
     };
   }
 }

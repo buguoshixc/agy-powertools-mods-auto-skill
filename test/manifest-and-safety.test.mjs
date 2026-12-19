@@ -200,6 +200,50 @@ describe("manifest: sidecars/panel/sidecar.json", () => {
   });
 });
 
+describe("manifest: rules/AGENTS.md", () => {
+  test("is a concise plain-markdown regular file <= 2 KiB guiding MCP usage without silent writes", () => {
+    const rulesPath = join(projectRoot, "rules", "AGENTS.md");
+    assert.equal(existsSync(rulesPath), true, "rules/AGENTS.md must exist");
+    const stats = lstatSync(rulesPath);
+    assert.equal(stats.isSymbolicLink(), false, "rules/AGENTS.md must not be a symlink");
+    assert.equal(stats.isFile(), true, "rules/AGENTS.md must be a regular file");
+    assert.ok(stats.size > 0, "rules/AGENTS.md must not be empty");
+    assert.ok(stats.size <= 2048, `rules/AGENTS.md is ${stats.size} bytes (must be <= 2048)`);
+
+    const content = readFileSync(rulesPath, "utf8");
+    assert.equal(
+      Buffer.byteLength(content, "utf8"),
+      stats.size,
+      "rules/AGENTS.md size check should match UTF-8 byte length",
+    );
+    assert.ok(content.trim().length > 0, "rules/AGENTS.md must contain non-whitespace text");
+    assert.equal(content.startsWith("---"), false, "rules/AGENTS.md must not start with YAML frontmatter");
+    assert.equal(
+      /^\uFEFF?\s*---(?:\r?\n|$)/.test(content),
+      false,
+      "rules/AGENTS.md must not have YAML frontmatter",
+    );
+
+    const lines = content.trimEnd().split(/\r?\n/);
+    assert.ok(lines.length <= 20, `rules/AGENTS.md should be concise (<= 20 lines, found ${lines.length})`);
+
+    assert.ok(
+      content.includes("agy-powertools-mods-auto-skill_auto-skill"),
+      "rules/AGENTS.md must reference agy-powertools-mods-auto-skill_auto-skill",
+    );
+    assert.ok(content.includes("search_lessons"), "rules/AGENTS.md must reference search_lessons");
+    assert.ok(content.includes("record_lesson"), "rules/AGENTS.md must reference record_lesson");
+    assert.ok(content.includes("get_rules_budget"), "rules/AGENTS.md must reference get_rules_budget");
+    assert.match(content, /\bmemory\b/i);
+    assert.match(content, /SQLite/i);
+    assert.match(content, /\brule\b/i);
+    assert.match(content, /\bskill\b/i);
+    assert.match(content, /pending candidates?/i);
+    assert.match(content, /Sidecar/i);
+    assert.match(content, /never\b.*silently/i);
+  });
+});
+
 describe("manifest: package.json", () => {
   test("has zero runtime dependencies and requires Node >= 22.13", () => {
     const { data } = readJsonAt("package.json");

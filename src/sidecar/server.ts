@@ -356,12 +356,39 @@ export async function startSidecarServer(
   };
 
   let spoolLastDrain: string | null = null;
+  let mutationSeq = 0;
   let closed = false;
 
   function performDrain(): DrainSpoolResult {
     const counts = drainSpool({ dataDir, repo });
     spoolLastDrain = new Date().toISOString();
+    if (
+      counts.processedEvents > 0 ||
+      counts.createdCandidates > 0 ||
+      counts.mergedCandidates > 0
+    ) {
+      mutationSeq += 1;
+    }
     return counts;
+  }
+
+  function getRevisionInfo(): {
+    revision: string;
+    spoolLastDrain: string | null;
+    pendingCandidates: number;
+    activeLessons: number;
+  } {
+    const snap = repo.getRevisionSnapshot();
+    const digest = createHash("sha256")
+      .update(JSON.stringify([mutationSeq, snap]), "utf8")
+      .digest("hex")
+      .slice(0, 16);
+    return {
+      revision: `rev_${digest}`,
+      spoolLastDrain,
+      pendingCandidates: snap.pendingCandidates,
+      activeLessons: snap.activeLessons,
+    };
   }
 
   function runDrainSafely(): void {
@@ -506,6 +533,7 @@ export async function startSidecarServer(
     return {
       pluginId: PLUGIN_ID,
       version: PLUGIN_VERSION,
+      revision: getRevisionInfo().revision,
       repos,
       activeRepo,
       stats: repo.getStats(activeRepo?.repoId),
@@ -579,6 +607,7 @@ export async function startSidecarServer(
           signalType: candidate.signalType,
         },
       });
+      mutationSeq += 1;
       return { ok: true, candidate: updated };
     }
 
@@ -598,6 +627,7 @@ export async function startSidecarServer(
     } catch (error) {
       throw new HttpError(400, errorMessage(error));
     }
+    mutationSeq += 1;
     let budget: RepoRulesBudgetReport | null = null;
     try {
       budget = scanRepoRulesBudget(request.repoRoot, { home });
@@ -694,6 +724,7 @@ export async function startSidecarServer(
         action: "record_lesson",
         detail: { tier: "memory", lessonId: lesson.id, source: "sidecar_ui" },
       });
+      mutationSeq += 1;
       return {
         ok: true,
         tier: "memory",
@@ -753,6 +784,7 @@ export async function startSidecarServer(
         },
       });
     }
+    mutationSeq += 1;
     return {
       ok: true,
       tier,
@@ -785,6 +817,7 @@ export async function startSidecarServer(
         previousStatus: lesson.status,
       },
     });
+    mutationSeq += 1;
     return { ok: true, lesson: updated };
   }
 
@@ -798,6 +831,15 @@ export async function startSidecarServer(
     if (pathname === "/api/overview") {
       if (method !== "GET") throw new HttpError(405, "method_not_allowed");
       sendJson(res, 200, buildOverview(url));
+      return;
+    }
+
+    if (pathname === "/api/revision") {
+      if (method !== "GET") {
+        req.resume();
+        throw new HttpError(405, "method_not_allowed");
+      }
+      sendJson(res, 200, getRevisionInfo());
       return;
     }
 

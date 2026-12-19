@@ -6,6 +6,7 @@
   var DEFAULT_TOKEN_BUDGET = 20000;
   var DEFAULT_FILE_LIMIT = 24000;
   var WARN_RATIO = 0.8;
+  var POLL_INTERVAL_MS = 5000;
 
   var TIER_LABELS = { rule: "Rule", skill: "Skill", memory: "Memory" };
   var SIGNAL_LABELS = {
@@ -51,6 +52,15 @@
     lessonFormOpen: false,
     manualDraft: { title: "", problem: "", solution: "", errorSignature: "", tags: "", tier: "memory" },
     notice: null,
+    lastRevision: "",
+    lastPendingCandidates: 0,
+    lastActiveLessons: 0,
+    pendingUpdate: null,
+    pollTimer: null,
+    pollInFlight: false,
+    updateBannerEl: null,
+    candidatesTabEl: null,
+    assetsTabEl: null,
   };
 
   function cls(name) {
@@ -186,21 +196,109 @@
     return data || {};
   }
 
+  function defaultTargetMode(candidate) {
+    if (candidate.recommendedTier === "skill") return "skill";
+    if (candidate.recommendedTier === "memory") return "memory";
+    return "rule_file";
+  }
+
+  function updateDraftDirty(draft) {
+    draft.dirty =
+      draft.title !== draft.baseTitle ||
+      draft.slug !== draft.baseSlug ||
+      draft.markdownContent !== draft.baseMarkdownContent ||
+      draft.targetMode !== draft.baseTargetMode;
+  }
+
   function ensureDraft(candidate) {
     var existing = state.drafts[candidate.id];
-    if (existing && existing.updatedAt === candidate.updatedAt) return existing;
-    var targetMode = "rule_file";
-    if (candidate.recommendedTier === "skill") targetMode = "skill";
-    else if (candidate.recommendedTier === "memory") targetMode = "memory";
+    var baseTitle = candidate.title || "";
+    var baseSlug = "";
+    var baseMarkdownContent = candidate.draftMarkdown || "";
+    var baseTargetMode = defaultTargetMode(candidate);
+    if (existing) {
+      if (existing.dirty) {
+        existing.updatedAt = candidate.updatedAt;
+        existing.baseTitle = baseTitle;
+        existing.baseSlug = baseSlug;
+        existing.baseMarkdownContent = baseMarkdownContent;
+        existing.baseTargetMode = baseTargetMode;
+        return existing;
+      }
+      if (existing.updatedAt === candidate.updatedAt) return existing;
+    }
     var draft = {
       updatedAt: candidate.updatedAt,
-      title: candidate.title || "",
-      slug: "",
-      markdownContent: candidate.draftMarkdown || "",
-      targetMode: targetMode,
+      title: baseTitle,
+      slug: baseSlug,
+      markdownContent: baseMarkdownContent,
+      targetMode: baseTargetMode,
+      baseTitle: baseTitle,
+      baseSlug: baseSlug,
+      baseMarkdownContent: baseMarkdownContent,
+      baseTargetMode: baseTargetMode,
+      dirty: false,
     };
     state.drafts[candidate.id] = draft;
     return draft;
+  }
+
+  function hasDirtyCandidateDraft() {
+    var ids = Object.keys(state.drafts);
+    for (var i = 0; i < ids.length; i += 1) {
+      var draft = state.drafts[ids[i]];
+      if (draft && draft.dirty === true) return true;
+    }
+    return false;
+  }
+
+  function hasDirtyManualDraft() {
+    if (!state.lessonFormOpen) return false;
+    var draft = state.manualDraft;
+    if (!draft) return false;
+    if (String(draft.title || "").trim()) return true;
+    if (String(draft.problem || "").trim()) return true;
+    if (String(draft.solution || "").trim()) return true;
+    if (String(draft.errorSignature || "").trim()) return true;
+    if (String(draft.tags || "").trim()) return true;
+    if (draft.tier && draft.tier !== "memory") return true;
+    return false;
+  }
+
+  function isEditableElementFocused() {
+    var active = document.activeElement;
+    if (!active || active === document.body || active === document.documentElement) return false;
+    var tag = typeof active.tagName === "string" ? active.tagName.toUpperCase() : "";
+    if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return true;
+    if (active.isContentEditable) return true;
+    return false;
+  }
+
+  function hasActiveEditingState() {
+    return hasDirtyCandidateDraft() || hasDirtyManualDraft() || isEditableElementFocused();
+  }
+
+  function hasAnyPendingAction() {
+    return Object.keys(state.pending).length > 0;
+  }
+
+  function syncRevisionBaseline(overview) {
+    if (!overview || typeof overview !== "object") return;
+    if (typeof overview.revision === "string" && overview.revision) {
+      state.lastRevision = overview.revision;
+    }
+    var stats = overview.globalStats || overview.stats;
+    if (stats && typeof stats === "object") {
+      state.lastPendingCandidates = Number(stats.pendingCandidates) || 0;
+      state.lastActiveLessons = Number(stats.activeLessons) || 0;
+    }
+  }
+
+  function computeDeltaCount(pendingCandidates, activeLessons) {
+    var nextTotal = (Number(pendingCandidates) || 0) + (Number(activeLessons) || 0);
+    var prevTotal = (Number(state.lastPendingCandidates) || 0) + (Number(state.lastActiveLessons) || 0);
+    var diff = nextTotal - prevTotal;
+    return diff > 0 ? diff : 0;
   }
 
   function buildPromotionPayload(candidate) {
@@ -267,14 +365,114 @@
   }
 
   async function refreshAll(options) {
+    var opts = options || {};
+    var silent = Boolean(opts.silent);
+    var prevPending = state.lastPendingCandidates;
+    var prevActive = state.lastActiveLessons;
     try {
-      var repoPath = options && options.repoPath ? options.repoPath : "";
+      var repoPath = opts.repoPath ? opts.repoPath : "";
       await loadOverview(repoPath);
       await Promise.all([loadCandidates(), loadLessons()]);
     } catch (error) {
+      if (silent) return;
       reportError(error);
     }
+    if (silent && (hasActiveEditingState() || hasAnyPendingAction())) {
+      var overview = state.overview || {};
+      var stats = overview.globalStats || overview.stats || {};
+      var pendingCandidates =
+        opts.revisionInfo && typeof opts.revisionInfo.pendingCandidates === "number"
+          ? opts.revisionInfo.pendingCandidates
+          : Number(stats.pendingCandidates) || 0;
+      var activeLessons =
+        opts.revisionInfo && typeof opts.revisionInfo.activeLessons === "number"
+          ? opts.revisionInfo.activeLessons
+          : Number(stats.activeLessons) || 0;
+      var nextRevision =
+        (typeof overview.revision === "string" && overview.revision) ||
+        (opts.revisionInfo && opts.revisionInfo.revision) ||
+        state.lastRevision;
+      var delta = pendingCandidates + activeLessons - (prevPending + prevActive);
+      state.pendingUpdate = {
+        revision: nextRevision,
+        pendingCandidates: pendingCandidates,
+        activeLessons: activeLessons,
+        deltaCount: delta > 0 ? delta : 0,
+      };
+      syncUpdateBannerInPlace();
+      syncTabCountsInPlace();
+      return;
+    }
+    syncRevisionBaseline(state.overview);
+    state.pendingUpdate = null;
     render();
+  }
+
+  async function pollRevision() {
+    if (state.pollInFlight) return;
+    if (!state.token) return;
+    if (document.visibilityState === "hidden") return;
+    state.pollInFlight = true;
+    try {
+      var info = await apiRequest("GET", "/api/revision");
+      var revision = typeof info.revision === "string" ? info.revision : "";
+      if (!revision) return;
+      if (!state.lastRevision) {
+        state.lastRevision = revision;
+        if (typeof info.pendingCandidates === "number") {
+          state.lastPendingCandidates = info.pendingCandidates;
+        }
+        if (typeof info.activeLessons === "number") {
+          state.lastActiveLessons = info.activeLessons;
+        }
+        return;
+      }
+      if (revision === state.lastRevision) return;
+      if (state.pendingUpdate && state.pendingUpdate.revision === revision) return;
+
+      var pendingCandidates = Number(info.pendingCandidates) || 0;
+      var activeLessons = Number(info.activeLessons) || 0;
+      var deltaCount = computeDeltaCount(pendingCandidates, activeLessons);
+
+      if (hasActiveEditingState() || hasAnyPendingAction()) {
+        state.pendingUpdate = {
+          revision: revision,
+          pendingCandidates: pendingCandidates,
+          activeLessons: activeLessons,
+          deltaCount: deltaCount,
+        };
+        syncUpdateBannerInPlace();
+        syncTabCountsInPlace();
+        return;
+      }
+
+      await refreshAll({ silent: true, revisionInfo: info });
+    } catch (error) {
+      // Ignore transient background polling errors so UI state stays intact.
+    } finally {
+      state.pollInFlight = false;
+    }
+  }
+
+  function startPolling() {
+    if (state.pollTimer !== null) {
+      window.clearInterval(state.pollTimer);
+      state.pollTimer = null;
+    }
+    state.pollTimer = window.setInterval(function () {
+      void pollRevision();
+    }, POLL_INTERVAL_MS);
+    document.addEventListener("visibilitychange", function () {
+      if (document.visibilityState !== "hidden") {
+        void pollRevision();
+      }
+    });
+    window.addEventListener("beforeunload", function () {
+      if (state.pollTimer !== null) {
+        window.clearInterval(state.pollTimer);
+        state.pollTimer = null;
+      }
+    });
   }
 
   async function handleDrain() {
@@ -330,6 +528,7 @@
         { body: buildPromotionPayload(candidate) },
       );
       delete state.previews[candidateId];
+      delete state.drafts[candidateId];
       var summary = result.targetRelativePath
         ? "已落盘：" + result.targetRelativePath
         : "已写入本地 Memory（未修改仓库文件）";
@@ -348,6 +547,7 @@
     try {
       await apiRequest("POST", "/api/candidates/" + encodeURIComponent(candidateId) + "/dismiss");
       delete state.previews[candidateId];
+      delete state.drafts[candidateId];
       setNotice("success", "已忽略该候选");
     } catch (error) {
       reportError(error);
@@ -599,6 +799,92 @@
     return header;
   }
 
+  function ensureUpdateBannerSlot() {
+    if (!state.updateBannerEl) {
+      var slot = el("div", cls("update-banner-slot"));
+      slot.setAttribute("aria-live", "polite");
+      state.updateBannerEl = slot;
+    }
+    return state.updateBannerEl;
+  }
+
+  function syncUpdateBannerInPlace() {
+    var slot = state.updateBannerEl;
+    if (!slot) return;
+    clearNode(slot);
+    var update = state.pendingUpdate;
+    if (!update) {
+      slot.setAttribute("hidden", "");
+      return;
+    }
+    slot.removeAttribute("hidden");
+    var banner = el("div", cls("update-banner"));
+    banner.setAttribute("role", "status");
+    var text =
+      update.deltaCount > 0
+        ? "检测到 " + formatNumber(update.deltaCount) + " 条新数据，点击刷新"
+        : "检测到新数据变更，点击刷新";
+    banner.appendChild(el("span", cls("update-banner-text"), text));
+
+    var actions = el("div", cls("update-actions"));
+    var refreshBtn = el(
+      "button",
+      cls("button") + " " + cls("button-primary") + " " + cls("button-small"),
+      "立即刷新",
+    );
+    refreshBtn.setAttribute("type", "button");
+    refreshBtn.addEventListener("click", function () {
+      state.pendingUpdate = null;
+      syncUpdateBannerInPlace();
+      void refreshAll();
+    });
+    actions.appendChild(refreshBtn);
+
+    var laterBtn = el("button", cls("button") + " " + cls("button-small"), "稍后");
+    laterBtn.setAttribute("type", "button");
+    laterBtn.addEventListener("click", function () {
+      if (update.revision) state.lastRevision = update.revision;
+      if (typeof update.pendingCandidates === "number") {
+        state.lastPendingCandidates = update.pendingCandidates;
+      }
+      if (typeof update.activeLessons === "number") {
+        state.lastActiveLessons = update.activeLessons;
+      }
+      state.pendingUpdate = null;
+      syncUpdateBannerInPlace();
+    });
+    actions.appendChild(laterBtn);
+
+    banner.appendChild(actions);
+    slot.appendChild(banner);
+  }
+
+  function getPendingCandidatesCount() {
+    var pendingCount = 0;
+    state.candidates.forEach(function (candidate) {
+      if (candidate.status === "pending") pendingCount += 1;
+    });
+    return pendingCount;
+  }
+
+  function syncTabCountsInPlace() {
+    var update = state.pendingUpdate;
+    if (state.candidatesTabEl) {
+      var candidateCount =
+        update && typeof update.pendingCandidates === "number"
+          ? update.pendingCandidates
+          : getPendingCandidatesCount();
+      state.candidatesTabEl.textContent = "待审候选 (" + candidateCount + ")";
+    }
+    if (state.assetsTabEl) {
+      var lessonCount =
+        update && typeof update.activeLessons === "number"
+          ? update.activeLessons
+          : state.lessons.length;
+      state.assetsTabEl.textContent = "记忆与资产 (" + lessonCount + ")";
+    }
+  }
+
   function renderNotice() {
     var notice = state.notice;
     var box = el("div", cls("notice") + " " + cls("notice-" + (notice.type || "info")));
@@ -610,10 +896,9 @@
   function renderTabs() {
     var nav = el("nav", cls("tabs"));
     nav.setAttribute("role", "tablist");
-    var pendingCount = 0;
-    state.candidates.forEach(function (candidate) {
-      if (candidate.status === "pending") pendingCount += 1;
-    });
+    state.candidatesTabEl = null;
+    state.assetsTabEl = null;
+    var pendingCount = getPendingCandidatesCount();
     var tabs = [
       { key: "candidates", label: "待审候选 (" + pendingCount + ")" },
       { key: "assets", label: "记忆与资产 (" + state.lessons.length + ")" },
@@ -634,8 +919,11 @@
         state.activeTab = tab.key;
         render();
       });
+      if (tab.key === "candidates") state.candidatesTabEl = button;
+      else if (tab.key === "assets") state.assetsTabEl = button;
       nav.appendChild(button);
     });
+    syncTabCountsInPlace();
     return nav;
   }
 
@@ -843,6 +1131,7 @@
     });
     tierSelect.addEventListener("change", function () {
       draft.targetMode = tierSelect.value;
+      updateDraftDirty(draft);
       render();
     });
     actions.appendChild(tierSelect);
@@ -904,6 +1193,7 @@
     titleInput.value = draft.title;
     titleInput.addEventListener("input", function () {
       draft.title = titleInput.value;
+      updateDraftDirty(draft);
     });
     editorBody.appendChild(buildField("标题", titleInput));
 
@@ -914,6 +1204,7 @@
     slugInput.value = draft.slug;
     slugInput.addEventListener("input", function () {
       draft.slug = slugInput.value;
+      updateDraftDirty(draft);
     });
     editorBody.appendChild(buildField("Slug（文件名）", slugInput));
 
@@ -923,6 +1214,7 @@
     markdownInput.value = draft.markdownContent;
     markdownInput.addEventListener("input", function () {
       draft.markdownContent = markdownInput.value;
+      updateDraftDirty(draft);
     });
     editorBody.appendChild(
       buildField(
@@ -1500,6 +1792,9 @@
     if (!root) return;
     clearNode(root);
     root.appendChild(renderTopbar());
+    var bannerSlot = ensureUpdateBannerSlot();
+    syncUpdateBannerInPlace();
+    root.appendChild(bannerSlot);
     if (state.notice) root.appendChild(renderNotice());
     root.appendChild(renderTabs());
     var panel = el("section", cls("panel"));
@@ -1529,6 +1824,7 @@
     }
     render();
     void refreshAll();
+    startPolling();
   }
 
   if (document.readyState === "loading") {

@@ -19,7 +19,12 @@ import { after, describe, test } from "node:test";
 import { fileURLToPath } from "node:url";
 
 import { installPlugin } from "../scripts/install.mjs";
-import { uninstallPlugin } from "../scripts/uninstall.mjs";
+import {
+  UninstallLockedError,
+  formatUninstallError,
+  runCli,
+  uninstallPlugin,
+} from "../scripts/uninstall.mjs";
 
 const testDir = dirname(fileURLToPath(import.meta.url));
 const projectRoot = resolve(testDir, "..");
@@ -145,6 +150,18 @@ function assertInstalledBundle(seeded, result, pinnedNode) {
   const pluginJson = readJson(installedPluginJsonPath);
   assert.equal(pluginJson.name, PLUGIN_ID);
 
+  // rules/AGENTS.md: regular file <= 2 KiB, byte-identical copy of source rules file.
+  const installedRulesAgentsPath = join(seeded.installDir, "rules", "AGENTS.md");
+  const rulesStats = assertRegularFile(installedRulesAgentsPath);
+  assert.ok(rulesStats.size > 0 && rulesStats.size <= 2048, `installed rules/AGENTS.md is ${rulesStats.size} bytes`);
+  assert.equal(
+    Buffer.compare(
+      readFileSync(installedRulesAgentsPath),
+      readFileSync(join(projectRoot, "rules", "AGENTS.md")),
+    ),
+    0,
+  );
+
   // Required compiled outputs and sidecar launcher.
   for (const rel of [
     "dist/hooks/entry.js",
@@ -154,6 +171,7 @@ function assertInstalledBundle(seeded, result, pinnedNode) {
     "dist/sidecar/ui/app.js",
     "dist/sidecar/ui/styles.css",
     "sidecars/panel/main.mjs",
+    "rules/AGENTS.md",
     "LICENSE",
     "README.md",
     "assets/logo.svg",
@@ -265,6 +283,7 @@ describe("installPlugin", () => {
     assert.ok(firstSnapshot.has("hooks.json"));
     assert.ok(firstSnapshot.has("mcp_config.json"));
     assert.ok(firstSnapshot.has("package.json"));
+    assert.ok(firstSnapshot.has("rules/AGENTS.md"));
     assert.ok(firstSnapshot.has("sidecars/panel/sidecar.json"));
     assert.ok(firstSnapshot.has("dist/hooks/entry.js"));
     assert.ok(firstSnapshot.has("dist/sidecar/ui/index.html"));
@@ -314,6 +333,7 @@ describe("installPlugin", () => {
     assert.ok(result.files.includes("hooks.json"));
     assert.ok(result.files.includes("mcp_config.json"));
     assert.ok(result.files.includes("package.json"));
+    assert.ok(result.files.includes("rules/AGENTS.md"));
     assert.ok(result.files.includes("sidecars/panel/sidecar.json"));
     assert.ok(result.files.includes("dist/hooks/entry.js"));
     assert.ok(result.files.includes("dist/sidecar/ui/index.html"));
@@ -325,10 +345,12 @@ describe("installPlugin", () => {
     const fakeSource = nextTempPath("fake-source");
     mkdirSync(join(fakeSource, "sidecars", "panel"), { recursive: true });
     mkdirSync(join(fakeSource, "assets"), { recursive: true });
+    mkdirSync(join(fakeSource, "rules"), { recursive: true });
     for (const rel of [
       "plugin.json",
       "hooks.json",
       "mcp_config.json",
+      "rules/AGENTS.md",
       "LICENSE",
       "package.json",
       "sidecars/panel/main.mjs",
@@ -427,6 +449,86 @@ describe("uninstallPlugin", () => {
     assertProtectedFilesUntouched(seeded);
     assert.deepEqual(readdirSync(seeded.pluginsRoot), ["agy-powertools"]);
   });
+
+  test("rejects with UninstallLockedError when pluginDir removal fails with EBUSY", async () => {
+    const seeded = createSeededHome("uninstall-locked-plugin");
+    await installPlugin({ home: seeded.home, nodePath: pinnedNode });
+
+    const busyError = Object.assign(new Error("EBUSY: resource busy or locked"), { code: "EBUSY" });
+    let capturedError;
+    await assert.rejects(
+      () =>
+        uninstallPlugin({
+          home: seeded.home,
+          removeDir: () => {
+            throw busyError;
+          },
+        }),
+      (err) => {
+        capturedError = err;
+        return err instanceof UninstallLockedError;
+      },
+    );
+
+    assert.equal(capturedError.locked, true);
+    assert.equal(capturedError.code, "EBUSY");
+    assert.equal(capturedError.target, "plugin");
+    assert.equal(capturedError.targetPath, seeded.installDir);
+    assert.equal(capturedError.pluginId, PLUGIN_ID);
+    assert.equal(capturedError.pluginRemoved, false);
+    assert.equal(capturedError.dataRemoved, false);
+    assert.match(capturedError.message, /Sidecar\/MCP/i);
+    assert.match(capturedError.message, /无法删除/);
+    assert.ok(capturedError.hint.includes("Customizations -> Plugins"));
+    assert.ok(capturedError.hint.includes("Auto-Skill (Powertools Mod)"));
+    assert.ok(capturedError.hint.includes("npm run uninstall:plugin"));
+    assert.equal(capturedError.hint.includes("--purge-data"), false);
+    assert.equal(existsSync(seeded.installDir), true);
+    assert.equal(existsSync(seeded.dataDir), true);
+    assertProtectedFilesUntouched(seeded);
+  });
+
+  test("rejects with UninstallLockedError when dataDir removal fails with EPERM or EACCES under purgeData", async () => {
+    for (const code of ["EPERM", "EACCES"]) {
+      const seeded = createSeededHome(`uninstall-locked-data-${code.toLowerCase()}`);
+      await installPlugin({ home: seeded.home, nodePath: pinnedNode });
+      writeFileSync(join(seeded.dataDir, "auto-skill.db"), "locked db", "utf8");
+
+      let capturedError;
+      await assert.rejects(
+        () =>
+          uninstallPlugin({
+            home: seeded.home,
+            purgeData: true,
+            removeDir: (target) => {
+              if (target === seeded.installDir) {
+                rmSync(target, { recursive: true, force: true });
+                return;
+              }
+              throw Object.assign(new Error(`${code}: operation not permitted`), { code });
+            },
+          }),
+        (err) => {
+          capturedError = err;
+          return err instanceof UninstallLockedError;
+        },
+      );
+
+      assert.equal(capturedError.locked, true);
+      assert.equal(capturedError.code, code);
+      assert.equal(capturedError.target, "data");
+      assert.equal(capturedError.targetPath, seeded.dataDir);
+      assert.equal(capturedError.pluginId, PLUGIN_ID);
+      assert.equal(capturedError.pluginRemoved, true);
+      assert.equal(capturedError.dataRemoved, false);
+      assert.ok(capturedError.hint.includes("Customizations -> Plugins"));
+      assert.ok(capturedError.hint.includes("Auto-Skill (Powertools Mod)"));
+      assert.ok(capturedError.hint.includes("npm run uninstall:plugin -- --purge-data"));
+      assert.equal(existsSync(seeded.installDir), false);
+      assert.equal(existsSync(seeded.dataDir), true);
+      assertProtectedFilesUntouched(seeded);
+    }
+  });
 });
 
 describe("CLI invocation", () => {
@@ -474,6 +576,86 @@ describe("CLI invocation", () => {
     assert.equal(parsed.purgedData, true);
     assert.equal(existsSync(seeded.installDir), false);
     assert.equal(existsSync(seeded.dataDir), false);
+    assertProtectedFilesUntouched(seeded);
+  });
+
+  test("uninstall.mjs CLI formats locked directory errors for --json and human output with exit code 1", async () => {
+    const seeded = createSeededHome("cli-uninstall-locked");
+    await installPlugin({ home: seeded.home, nodePath: pinnedNode });
+    const throwEbusy = () => {
+      throw Object.assign(new Error("EBUSY: resource busy or locked"), { code: "EBUSY" });
+    };
+
+    const jsonStdout = [];
+    const jsonStderr = [];
+    let jsonExitCode = 0;
+    const jsonCode = await runCli(["--home", seeded.home, "--json"], {
+      removeDir: throwEbusy,
+      stdout: (line) => jsonStdout.push(line),
+      stderr: (line) => jsonStderr.push(line),
+      setExitCode: (code) => {
+        jsonExitCode = code;
+      },
+    });
+    assert.equal(jsonCode, 1);
+    assert.equal(jsonExitCode, 1);
+    assert.deepEqual(jsonStderr, []);
+    const payload = JSON.parse(jsonStdout.join("\n"));
+    assert.equal(payload.ok, false);
+    assert.equal(payload.locked, true);
+    assert.equal(payload.code, "EBUSY");
+    assert.equal(payload.target, "plugin");
+    assert.equal(payload.targetPath, seeded.installDir);
+    assert.equal(payload.pluginId, PLUGIN_ID);
+    assert.equal(payload.pluginRemoved, false);
+    assert.equal(payload.dataRemoved, false);
+    assert.equal(typeof payload.error, "string");
+    assert.ok(payload.hint.includes("Customizations -> Plugins"));
+    assert.ok(payload.hint.includes("Auto-Skill (Powertools Mod)"));
+
+    const humanStdout = [];
+    const humanStderr = [];
+    let humanExitCode = 0;
+    const humanCode = await runCli(["--home", seeded.home], {
+      removeDir: throwEbusy,
+      stdout: (line) => humanStdout.push(line),
+      stderr: (line) => humanStderr.push(line),
+      setExitCode: (code) => {
+        humanExitCode = code;
+      },
+    });
+    assert.equal(humanCode, 1);
+    assert.equal(humanExitCode, 1);
+    assert.deepEqual(humanStdout, []);
+    const errText = humanStderr.join("\n");
+    assert.ok(errText.includes("EBUSY"));
+    assert.ok(errText.includes("Customizations -> Plugins"));
+    assert.ok(errText.includes("Auto-Skill (Powertools Mod)"));
+    assert.ok(errText.includes("npm run uninstall:plugin"));
+    assert.equal(/\n\s+at\s+/.test(errText), false, "human error output must not contain a raw stack trace");
+
+    const sampleErr = new UninstallLockedError({
+      code: "EACCES",
+      target: "data",
+      targetPath: seeded.dataDir,
+      pluginId: PLUGIN_ID,
+      pluginRemoved: true,
+      dataRemoved: false,
+      purgeData: true,
+    });
+    const formattedJson = JSON.parse(formatUninstallError(sampleErr, { json: true }));
+    assert.equal(formattedJson.ok, false);
+    assert.equal(formattedJson.locked, true);
+    assert.equal(formattedJson.code, "EACCES");
+    assert.equal(formattedJson.target, "data");
+    assert.equal(formattedJson.pluginRemoved, true);
+    assert.equal(formattedJson.dataRemoved, false);
+    assert.ok(formattedJson.hint.includes("--purge-data"));
+
+    const formattedHuman = formatUninstallError(sampleErr, { json: false });
+    assert.ok(formattedHuman.includes("EACCES"));
+    assert.ok(formattedHuman.includes("--purge-data"));
+    assert.equal(/\n\s+at\s+/.test(formattedHuman), false);
     assertProtectedFilesUntouched(seeded);
   });
 });

@@ -12,10 +12,11 @@
 
 ## 1. 概述
 
-Auto-Skill 由四个本地组件协作组成，全部只依赖 Node.js 内置模块：
+Auto-Skill 由五个本地组件协作组成，全部只依赖 Node.js 内置模块：
 
 | 组件 | 入口 | 职责 |
 | --- | --- | --- |
+| Plugin Rules | `rules/AGENTS.md` | 极简纯 Markdown 插件规则（`<= 2 KiB`、无 YAML frontmatter），引导 Agent 优先查询历史经验、规范记录经验（明确 `rule`/`skill` 仅生成待审候选不静默写盘）并在改规则前检查预算 |
 | Hooks | `dist/hooks/entry.js` | 接收 `PostToolUse` / `Stop` 事件，仅做轻量截断并追加到本地 Spool，保持在 20ms 内、失败开放（fail-open） |
 | MCP Server（`auto-skill`） | `dist/mcp/server.js` | 通过 stdio 暴露 `search_lessons`、`record_lesson`、`get_rules_budget` |
 | Sidecar Panel | `sidecars/panel/main.mjs` → `dist/sidecar/server.js` | 本地回环 HTTP 服务 + Aux Pane Web UI：排空 Spool、审阅候选、预览 Diff、落盘 Rule/Skill、管理 Memory 与 Rule 预算 |
@@ -120,7 +121,7 @@ node scripts/install.mjs --home <dir> --node <node 可执行文件路径> --dry-
 2. 校验 `plugin.json` 为普通文件且 `<= 32 KiB`、`name` 与插件 ID 一致、logo 文件存在；校验所有必需构建产物存在。
 3. 校验目标目录不是符号链接，且严格位于 `<home>/.gemini/config/plugins/` 之内（同时校验真实路径，拒绝 junction/符号链接逃逸）。
 4. 以「临时暂存目录 + 切换」方式干净复制（重复安装幂等，不残留旧文件）：
-   - `plugin.json`、`LICENSE`、`README.md`（存在时）、`assets/`、完整 `dist/`（含 `dist/sidecar/ui/`）、`sidecars/panel/main.mjs`；
+   - `plugin.json`、`LICENSE`、`README.md`（存在时）、`assets/`、`rules/`（校验 `rules/AGENTS.md` 为非空普通文件且 `<= 2 KiB`）、完整 `dist/`（含 `dist/sidecar/ui/`）、`sidecars/panel/main.mjs`；
    - 最小运行时 `package.json`：`{ name, version, type: "module", private: true, engines }`（无 `devDependencies` / `dependencies`）；
    - 安装后的配置写回固定 Node 路径：
      - `sidecars/panel/sidecar.json` 的 `command`；
@@ -168,6 +169,7 @@ node scripts/install.mjs --home <dir> --node <node 可执行文件路径> --dry-
 
 | 清单文件 | 注册内容 | 说明 |
 | --- | --- | --- |
+| `rules/AGENTS.md` | 轻量插件规则（纯 Markdown、无 YAML frontmatter、`<= 2 KiB`） | 引导 Agent 优先调用 `search_lessons`、`record_lesson`、`get_rules_budget`，并声明 `rule`/`skill` 仅创建 Sidecar 待审候选而不静默写盘 |
 | `hooks.json` | `PostToolUse`（分组 `matcher: "*"` + `hooks`，`timeout: 5`）与 `Stop`（扁平数组，`timeout: 5`） | 仅当工具可写/命令执行/失败或会话停止时追加 Spool；只读成功调用会被跳过 |
 | `mcp_config.json` | `mcpServers["auto-skill"]`，`env.NODE_USE_ENV_PROXY = "0"` | 仅交付上表 3 个工具；rule/skill 不直接写盘 |
 | `sidecars/panel/sidecar.json` | `has_web_ui: true`，Aux Pane 视图 `SIDECAR_UI_ENTRYPOINT_AUX_PANE`，`agent_permissions.allows_user_interactions: false`，`restart_policy: "always"` | 仅绑定回环地址 `127.0.0.1`，API 需 `x-sidecar-token`（或 `token` 查询参数），未认证请求返回 401 |
@@ -258,6 +260,7 @@ node scripts/uninstall.mjs --purge-data
 
 ```text
 plugin.json / hooks.json / mcp_config.json     Antigravity 插件清单
+rules/AGENTS.md                                极简插件规则（<= 2 KiB、KV-cache 友好）
 sidecars/panel/                                Sidecar 面板启动器与 sidecar.json
 src/shared/                                    常量、类型、路径/安全工具、脱敏、Powertools 元数据只读解析
 src/storage/                                   SQLite schema/migrations、FTS5 仓库层
@@ -290,11 +293,13 @@ npm install
 npm run build && npm run install:plugin
 ```
 
-The installer validates Node `>= 22.13.0`, required `dist/` outputs, `plugin.json` (`<= 32 KiB` regular file), and target path containment (no symlink/junction escapes). It copies a clean bundle to `~/.gemini/config/plugins/agy-powertools-mods-auto-skill`, pins the absolute Node executable into installed `hooks.json`, `mcp_config.json`, and `sidecars/panel/sidecar.json`, writes a minimal runtime `package.json`, and creates `<home>/.gemini/antigravity/plugin_data/agy-powertools-mods-auto-skill`. Re-installs are idempotent. Then open **Antigravity 2.0 → Customizations → Plugins / Companion**, enable **Auto-Skill (Powertools Mod)**, and open the Sidecar Aux Pane — no need to close or restart Antigravity.
+The installer validates Node `>= 22.13.0`, required `dist/` outputs, `plugin.json` (`<= 32 KiB` regular file), `rules/AGENTS.md` (non-empty regular file `<= 2 KiB`), and target path containment (no symlink/junction escapes). It copies a clean bundle (including `rules/AGENTS.md`) to `~/.gemini/config/plugins/agy-powertools-mods-auto-skill`, pins the absolute Node executable into installed `hooks.json`, `mcp_config.json`, and `sidecars/panel/sidecar.json`, writes a minimal runtime `package.json`, and creates `<home>/.gemini/antigravity/plugin_data/agy-powertools-mods-auto-skill`. Re-installs are idempotent. Then open **Antigravity 2.0 → Customizations → Plugins / Companion**, enable **Auto-Skill (Powertools Mod)**, and open the Sidecar Aux Pane — no need to close or restart Antigravity.
+
+**Plugin rules (`rules/AGENTS.md`):** A concise (`<= 2 KiB`, no YAML frontmatter) guidance file instructing the agent to check `search_lessons` first, record reusable lessons via `record_lesson` (`memory` writes only to local SQLite; `rule`/`skill` create pending Sidecar candidates without writing repository files silently), and check `get_rules_budget` before editing rule files.
 
 **MCP tools (`auto-skill`, stdio):** `search_lessons` (FTS5 + CJK fallback recall, increments hit counts), `record_lesson` (memory written directly to SQLite; rule/skill become pending candidates requiring Sidecar approval), and `get_rules_budget` (read-only rule context budget, include refs, and downgrade suggestions).
 
-**Transparency & security:** Phase 1 makes **zero outbound network connections**. Local reads are limited to hook stdin payloads, the transcript JSONL path supplied by the host, repository/global rule files, optional host Sidecar preload, and read-only non-secret metadata from `~/.gemini/antigravity/plugin_data/agy-powertools/ai-providers.json`. Local writes go only to the plugin install directory (install/uninstall) and the plugin data directory (`spool/`, `auto-skill.db`, `backups/`); repository files are written **only after explicit user approval** in the Sidecar panel, with backup, atomic rename, and secret redaction. The plugin never reads or modifies `app.asar`, never modifies `agy-powertools/` plugin files, `~/.gemini/config/config.json`, or the OS keyring, and never closes or restarts Antigravity. See `plugin.json` (`<= 32 KiB`, allowed Antigravity fields only) and `hooks.json` / `mcp_config.json` / `sidecar.json` for the exact registrations.
+**Transparency & security:** Phase 1 makes **zero outbound network connections**. Local reads are limited to hook stdin payloads, the transcript JSONL path supplied by the host, repository/global rule files, optional host Sidecar preload, and read-only non-secret metadata from `~/.gemini/antigravity/plugin_data/agy-powertools/ai-providers.json`. Local writes go only to the plugin install directory (install/uninstall) and the plugin data directory (`spool/`, `auto-skill.db`, `backups/`); repository files are written **only after explicit user approval** in the Sidecar panel, with backup, atomic rename, and secret redaction. The plugin never reads or modifies `app.asar`, never modifies `agy-powertools/` plugin files, `~/.gemini/config/config.json`, or the OS keyring, and never closes or restarts Antigravity. See `plugin.json` (`<= 32 KiB`, allowed Antigravity fields only), `rules/AGENTS.md` (`<= 2 KiB`), and `hooks.json` / `mcp_config.json` / `sidecar.json` for the exact registrations.
 
 **Clean uninstall:**
 

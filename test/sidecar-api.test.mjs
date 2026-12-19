@@ -143,6 +143,7 @@ describe("sidecar HTTP server", () => {
   test("rejects missing or wrong tokens on /api/* and enforces body size limit", async () => {
     const guarded = [
       ["GET", "/api/overview"],
+      ["GET", "/api/revision"],
       ["POST", "/api/drain"],
       ["GET", "/api/candidates"],
       ["GET", "/api/lessons"],
@@ -163,6 +164,10 @@ describe("sidecar HTTP server", () => {
 
     const queryToken = await fetch(`${server.origin}/api/candidates?token=${TOKEN}`);
     assert.equal(queryToken.status, 200);
+
+    const postRevision = await api("/api/revision", { method: "POST", body: {} });
+    assert.equal(postRevision.status, 405);
+    assert.deepEqual(postRevision.json, { error: "method_not_allowed" });
 
     const oversized = JSON.stringify({ title: "x".repeat(300 * 1024) });
     const tooLarge = await fetch(`${server.origin}/api/lessons`, {
@@ -597,8 +602,102 @@ describe("sidecar HTTP server", () => {
     assert.equal(missingFields.status, 400);
   });
 
+  test("revision endpoint is deterministic when idle and advances on mutations", async () => {
+    const overview = await api(`/api/overview?repoPath=${encodeURIComponent(tmpRepo)}`);
+    assert.equal(overview.status, 200, overview.text);
+    assert.equal(typeof overview.json.revision, "string");
+    assert.match(overview.json.revision, /^rev_[0-9a-f]{16}$/);
+
+    const rev1 = await api("/api/revision");
+    assert.equal(rev1.status, 200, rev1.text);
+    assert.equal(typeof rev1.json.revision, "string");
+    assert.match(rev1.json.revision, /^rev_[0-9a-f]{16}$/);
+    assert.equal(
+      rev1.json.spoolLastDrain === null || typeof rev1.json.spoolLastDrain === "string",
+      true,
+    );
+    assert.equal(typeof rev1.json.pendingCandidates, "number");
+    assert.equal(typeof rev1.json.activeLessons, "number");
+    assert.equal(rev1.json.revision, overview.json.revision);
+
+    // Repeated calls without DB changes must return the exact same revision.
+    const rev2 = await api("/api/revision");
+    assert.equal(rev2.status, 200, rev2.text);
+    assert.equal(rev2.json.revision, rev1.json.revision);
+    assert.equal(rev2.json.pendingCandidates, rev1.json.pendingCandidates);
+    assert.equal(rev2.json.activeLessons, rev1.json.activeLessons);
+
+    // 1. Creating a memory lesson advances revision and activeLessons.
+    const createdMemory = await api("/api/lessons", {
+      method: "POST",
+      body: {
+        title: "Revision test memory lesson",
+        problem: "Need to verify revision digest increments on memory lesson creation",
+        solution: "Check /api/revision before and after POST /api/lessons.",
+        tags: ["revision", "test"],
+        tier: "memory",
+        repoPath: tmpRepo,
+      },
+    });
+    assert.equal(createdMemory.status, 200, createdMemory.text);
+    const revAfterMemory = await api("/api/revision");
+    assert.equal(revAfterMemory.status, 200);
+    assert.notEqual(revAfterMemory.json.revision, rev1.json.revision);
+    assert.equal(revAfterMemory.json.activeLessons, rev1.json.activeLessons + 1);
+    assert.equal(revAfterMemory.json.pendingCandidates, rev1.json.pendingCandidates);
+
+    // 2. Creating a rule candidate advances revision and pendingCandidates.
+    const createdCandidate = await api("/api/lessons", {
+      method: "POST",
+      body: {
+        title: "Revision test rule candidate",
+        problem: "Need to verify revision digest increments on rule candidate creation",
+        solution: "Queue as a pending candidate and verify /api/revision changes.",
+        tags: ["revision", "rule"],
+        tier: "rule",
+        repoPath: tmpRepo,
+      },
+    });
+    assert.equal(createdCandidate.status, 200, createdCandidate.text);
+    const revAfterCandidate = await api("/api/revision");
+    assert.equal(revAfterCandidate.status, 200);
+    assert.notEqual(revAfterCandidate.json.revision, revAfterMemory.json.revision);
+    assert.equal(
+      revAfterCandidate.json.pendingCandidates,
+      revAfterMemory.json.pendingCandidates + 1,
+    );
+    assert.equal(revAfterCandidate.json.activeLessons, revAfterMemory.json.activeLessons);
+
+    // 3. Dismissing a candidate advances revision and decrements pendingCandidates.
+    const dismissed = await api(
+      `/api/candidates/${encodeURIComponent(createdCandidate.json.candidate.id)}/dismiss`,
+      { method: "POST" },
+    );
+    assert.equal(dismissed.status, 200, dismissed.text);
+    const revAfterDismiss = await api("/api/revision");
+    assert.equal(revAfterDismiss.status, 200);
+    assert.notEqual(revAfterDismiss.json.revision, revAfterCandidate.json.revision);
+    assert.equal(
+      revAfterDismiss.json.pendingCandidates,
+      revAfterCandidate.json.pendingCandidates - 1,
+    );
+
+    // 4. Archiving a lesson advances revision and decrements activeLessons.
+    const archived = await api(
+      `/api/lessons/${encodeURIComponent(createdMemory.json.lesson.id)}/archive`,
+      { method: "POST" },
+    );
+    assert.equal(archived.status, 200, archived.text);
+    const revAfterArchive = await api("/api/revision");
+    assert.equal(revAfterArchive.status, 200);
+    assert.notEqual(revAfterArchive.json.revision, revAfterDismiss.json.revision);
+    assert.equal(revAfterArchive.json.activeLessons, revAfterDismiss.json.activeLessons - 1);
+  });
+
   test("background spool watcher drains appended events automatically", async () => {
     const repoId = computeRepoId(tmpRepo);
+    const revBefore = await api("/api/revision");
+    assert.equal(revBefore.status, 200, revBefore.text);
     const transcript3 = join(transcriptsDir, "transcript-3.jsonl");
     writeJsonl(transcript3, [
       transcriptStep(0, "USER_INPUT", { content: "<USER_REQUEST>修复 ESLint 失败</USER_REQUEST>" }),
@@ -643,6 +742,13 @@ describe("sidecar HTTP server", () => {
       );
     }, 8000);
     assert.ok(captured, "expected watcher or periodic sweep to capture the appended spool event");
+    const revAfter = await api("/api/revision");
+    assert.equal(revAfter.status, 200, revAfter.text);
+    assert.notEqual(revAfter.json.revision, revBefore.json.revision);
+    assert.ok(
+      revAfter.json.pendingCandidates >= revBefore.json.pendingCandidates + 1,
+      "expected pendingCandidates to increment after watcher captured candidate",
+    );
   });
 
   test("overview exposes read-only non-secret Powertools provider metadata", async () => {
@@ -724,6 +830,9 @@ describe("sidecar UI static security scan", () => {
     assert.ok(contents.js.includes("onWorkspaceChange"));
     assert.ok(contents.js.includes("workspace-change"));
     assert.ok(contents.js.includes("addEventListener"));
+    assert.ok(contents.js.includes("/api/revision"));
+    assert.ok(contents.js.includes("visibilityState"));
+    assert.ok(contents.js.includes("activeElement"));
 
     assert.ok(contents.css.includes(":root.dark"));
     assert.ok(contents.css.includes('body[data-agy-theme="dark"]'));

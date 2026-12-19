@@ -322,6 +322,40 @@ body[data-agy-theme="dark"] {
   min-width: 0;
 }
 
+/* Auto-refresh update banner */
+.ptmod-auto-skill-update-banner-slot[hidden] {
+  display: none;
+}
+
+.ptmod-auto-skill-update-banner {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px 8px;
+  padding: 6px 9px;
+  background: var(--ptmod-auto-skill-card);
+  border: 1px solid var(--ptmod-auto-skill-primary);
+  border-left-width: 3px;
+  border-radius: 6px;
+  font-size: 11.5px;
+  overflow-wrap: anywhere;
+}
+
+.ptmod-auto-skill-update-banner-text {
+  flex: 1 1 150px;
+  min-width: 0;
+  color: var(--ptmod-auto-skill-fg);
+  font-weight: 500;
+}
+
+.ptmod-auto-skill-update-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 5px;
+}
+
 /* Tabs */
 .ptmod-auto-skill-tabs {
   display: flex;

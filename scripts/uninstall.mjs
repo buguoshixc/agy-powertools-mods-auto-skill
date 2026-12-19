@@ -10,6 +10,92 @@ import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "nod
 import { fileURLToPath } from "node:url";
 
 const PLUGIN_ID = "agy-powertools-mods-auto-skill";
+const PLUGIN_DISPLAY_NAME = "Auto-Skill (Powertools Mod)";
+const LOCKED_ERROR_CODES = new Set(["EBUSY", "EPERM", "EACCES"]);
+
+function getErrorCode(error) {
+  return error && typeof error === "object" && "code" in error && typeof error.code === "string"
+    ? error.code
+    : null;
+}
+
+function isLockedRemoveError(error) {
+  const code = getErrorCode(error);
+  return code !== null && LOCKED_ERROR_CODES.has(code);
+}
+
+class UninstallLockedError extends Error {
+  constructor({
+    code,
+    target,
+    targetPath,
+    pluginId = PLUGIN_ID,
+    pluginRemoved = false,
+    dataRemoved = false,
+    purgeData = false,
+    cause,
+  }) {
+    const retryCommand = purgeData
+      ? "npm run uninstall:plugin -- --purge-data"
+      : "npm run uninstall:plugin";
+    const targetLabelZh = target === "data" ? "插件数据目录" : "插件安装目录";
+    const targetLabelEn = target === "data" ? "plugin data directory" : "plugin directory";
+    const message =
+      `无法删除${targetLabelZh}（${code}）：${targetPath} 正被运行中的 Sidecar/MCP 进程占用。 / ` +
+      `Cannot remove ${targetLabelEn} (${code}): ${targetPath} is locked by a running Sidecar/MCP process.`;
+    const hint =
+      `请先在 Antigravity 的 Customizations -> Plugins 中禁用 "${PLUGIN_DISPLAY_NAME}"（停止运行中的 Sidecar/MCP 进程），然后重试：${retryCommand}\n` +
+      `Disable "${PLUGIN_DISPLAY_NAME}" in Antigravity Customizations -> Plugins to stop the running Sidecar/MCP process, then retry: ${retryCommand}`;
+    super(message, cause ? { cause } : undefined);
+    this.name = "UninstallLockedError";
+    this.locked = true;
+    this.code = code;
+    this.target = target;
+    this.targetPath = targetPath;
+    this.pluginId = pluginId;
+    this.pluginRemoved = Boolean(pluginRemoved);
+    this.dataRemoved = Boolean(dataRemoved);
+    this.hint = hint;
+  }
+}
+
+function isUninstallLockedError(error) {
+  return (
+    error instanceof UninstallLockedError ||
+    Boolean(
+      error &&
+        typeof error === "object" &&
+        error.locked === true &&
+        typeof error.code === "string",
+    )
+  );
+}
+
+function formatUninstallError(error, { json = false } = {}) {
+  if (isUninstallLockedError(error)) {
+    const payload = {
+      ok: false,
+      locked: true,
+      code: error.code,
+      target: error.target,
+      targetPath: error.targetPath,
+      pluginId: error.pluginId ?? PLUGIN_ID,
+      pluginRemoved: Boolean(error.pluginRemoved),
+      dataRemoved: Boolean(error.dataRemoved),
+      error: error.message,
+      hint: error.hint,
+    };
+    if (json) {
+      return JSON.stringify(payload, null, 2);
+    }
+    return `Uninstall failed: ${payload.error}\n\nHint:\n${payload.hint}`;
+  }
+  const message = error instanceof Error ? error.message : String(error);
+  if (json) {
+    return JSON.stringify({ ok: false, error: message }, null, 2);
+  }
+  return `Uninstall failed: ${message}`;
+}
 
 const USAGE = `Usage: node scripts/uninstall.mjs [options]
 
@@ -115,6 +201,10 @@ function assertSafeRemovalTarget(rootDir, targetDir, label) {
 async function uninstallPlugin(opts = {}) {
   const dryRun = Boolean(opts && opts.dryRun);
   const purgeData = Boolean(opts && opts.purgeData);
+  const removeDir =
+    typeof opts?.removeDir === "function"
+      ? opts.removeDir
+      : (target) => rmSync(target, { recursive: true, force: true });
 
   const homeDir = resolveHome(opts?.home);
   const pluginsRoot = join(homeDir, ".gemini", "config", "plugins");
@@ -133,11 +223,45 @@ async function uninstallPlugin(opts = {}) {
   let dataRemoved = false;
 
   if (pluginExisted && !dryRun) {
-    rmSync(pluginDir, { recursive: true, force: true });
+    assertSafeRemovalTarget(pluginsRoot, pluginDir, "plugin directory");
+    try {
+      await removeDir(pluginDir);
+    } catch (error) {
+      if (isLockedRemoveError(error)) {
+        throw new UninstallLockedError({
+          code: getErrorCode(error),
+          target: "plugin",
+          targetPath: pluginDir,
+          pluginId: PLUGIN_ID,
+          pluginRemoved: false,
+          dataRemoved: false,
+          purgeData,
+          cause: error,
+        });
+      }
+      throw error;
+    }
     pluginRemoved = true;
   }
   if (purgeData && dataExisted && !dryRun) {
-    rmSync(dataDir, { recursive: true, force: true });
+    assertSafeRemovalTarget(dataRoot, dataDir, "plugin data directory");
+    try {
+      await removeDir(dataDir);
+    } catch (error) {
+      if (isLockedRemoveError(error)) {
+        throw new UninstallLockedError({
+          code: getErrorCode(error),
+          target: "data",
+          targetPath: dataDir,
+          pluginId: PLUGIN_ID,
+          pluginRemoved,
+          dataRemoved: false,
+          purgeData,
+          cause: error,
+        });
+      }
+      throw error;
+    }
     dataRemoved = true;
   }
 
@@ -232,29 +356,46 @@ function isDirectExecution() {
   }
 }
 
-async function runCli() {
+async function runCli(argv = process.argv.slice(2), io = {}) {
+  const writeOut =
+    typeof io?.stdout === "function" ? io.stdout : (line) => console.log(line);
+  const writeErr =
+    typeof io?.stderr === "function" ? io.stderr : (line) => console.error(line);
+  const setExitCode =
+    typeof io?.setExitCode === "function"
+      ? io.setExitCode
+      : (code) => {
+          process.exitCode = code;
+        };
+
   let parsed;
   try {
-    parsed = parseCliArgs(process.argv.slice(2));
+    parsed = parseCliArgs(argv);
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
-    console.error(`uninstall-plugin: ${message}\n\n${USAGE}`);
-    process.exitCode = 1;
-    return;
+    writeErr(`uninstall-plugin: ${message}\n\n${USAGE}`);
+    setExitCode(1);
+    return 1;
   }
   if (parsed.help) {
-    console.log(USAGE);
-    return;
+    writeOut(USAGE);
+    return 0;
   }
   try {
-    const result = await uninstallPlugin(parsed.opts);
-    if (parsed.json) console.log(JSON.stringify(result, null, 2));
-    else console.log(result.messages.join("\n"));
+    const uninstallOpts =
+      typeof io?.removeDir === "function"
+        ? { ...parsed.opts, removeDir: io.removeDir }
+        : parsed.opts;
+    const result = await uninstallPlugin(uninstallOpts);
+    if (parsed.json) writeOut(JSON.stringify(result, null, 2));
+    else writeOut(result.messages.join("\n"));
+    return 0;
   } catch (error) {
-    const message = error instanceof Error ? error.message : String(error);
-    if (parsed.json) console.log(JSON.stringify({ ok: false, error: message }, null, 2));
-    else console.error(`Uninstall failed: ${message}`);
-    process.exitCode = 1;
+    const formatted = formatUninstallError(error, { json: parsed.json });
+    if (parsed.json) writeOut(formatted);
+    else writeErr(formatted);
+    setExitCode(1);
+    return 1;
   }
 }
 
@@ -262,4 +403,4 @@ if (isDirectExecution()) {
   await runCli();
 }
 
-export { uninstallPlugin };
+export { UninstallLockedError, formatUninstallError, runCli, uninstallPlugin };

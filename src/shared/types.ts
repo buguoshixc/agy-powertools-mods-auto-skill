@@ -137,6 +137,8 @@ export interface LessonInput {
   tags?: string[];
   targetPath?: string;
   sourceCandidateId?: string;
+  version?: number;
+  supersededBy?: string;
   status?: LessonStatus;
 }
 
@@ -154,11 +156,30 @@ export interface LessonRecord {
   targetPath: string;
   contentHash: string;
   sourceCandidateId: string;
+  version: number;
+  supersededBy: string;
   hitCount: number;
   lastHitAt: string | null;
   status: LessonStatus;
   createdAt: string;
   updatedAt: string;
+}
+
+export interface SimilarLessonMatch {
+  lesson: LessonRecord;
+  similarity: number;
+  reason: "exact_hash" | "error_signature" | "similar_text";
+}
+
+export interface LessonAnalytics {
+  repoId: string | null;
+  tierCounts: Record<LessonTier, number>;
+  candidateCounts: Record<CandidateStatus, number>;
+  signalCounts: Record<SignalType, number>;
+  acceptanceRate: number | null;
+  totalHits: number;
+  topHitLessons: LessonRecord[];
+  staleRuleLessons: LessonRecord[];
 }
 
 export interface LessonSearchOptions {

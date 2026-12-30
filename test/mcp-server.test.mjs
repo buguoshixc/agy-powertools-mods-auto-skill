@@ -232,7 +232,7 @@ describe("mcp: stdio protocol and tool discovery", () => {
     assert.equal(initOld.result.protocolVersion, "2024-11-05");
     assert.equal(initOld.result.capabilities.tools.listChanged, false);
     assert.equal(initOld.result.serverInfo.name, "agy-powertools-mods-auto-skill");
-    assert.equal(initOld.result.serverInfo.version, "0.1.0");
+    assert.equal(initOld.result.serverInfo.version, "0.2.0");
     assert.equal(typeof initOld.result.instructions, "string");
 
     const initNew = await harness.sendRequest("initialize", {
@@ -549,6 +549,20 @@ describe("mcp: record_lesson and search_lessons", () => {
     assert.equal(recordCjk.json.tier, "memory");
     assert.equal(recordCjk.json.repoId, expectedRepoId);
     assert.equal(recordCjk.json.lesson.repoId, expectedRepoId);
+    assert.ok(Array.isArray(recordCjk.json.similarLessons));
+
+    const recordSimilar = await harness.callTool("record_lesson", {
+      title: "Docker build cache EACCES workaround",
+      problem: "Docker buildkit cache fails with permission denied",
+      solution: "Fix cache permissions",
+      errorSignature: "EACCES permission denied buildkit",
+      tier: "memory",
+      repoPath: env.repo,
+    });
+    assert.ok(
+      recordSimilar.json.similarLessons.some((item) => item.id === recordMemory.json.lessonId),
+      "record_lesson should surface similar existing lessons",
+    );
 
     const candidateRule = await harness.callTool("record_lesson", {
       title: "Rule Candidate Needs Sidecar Approval",
@@ -607,8 +621,8 @@ describe("mcp: record_lesson and search_lessons", () => {
       candidates: repo.listCandidates({ repoId: expectedRepoId, status: "pending" }),
       ruleLesson: repo.getLesson(candidateRule.json.candidateId),
     }));
-    assert.equal(dbState.stats.lessons, 2);
-    assert.equal(dbState.stats.activeLessons, 2);
+    assert.equal(dbState.stats.lessons, 3);
+    assert.equal(dbState.stats.activeLessons, 3);
     assert.equal(dbState.stats.candidates, 2);
     assert.equal(dbState.stats.pendingCandidates, 2);
     assert.equal(dbState.memoryLesson.tier, "memory");

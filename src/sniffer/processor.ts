@@ -11,7 +11,7 @@ import {
   writeFileSync,
 } from "node:fs";
 import { dirname, isAbsolute, join, resolve } from "node:path";
-import { TOOL_EVENT_RETENTION_DAYS } from "../shared/constants.js";
+import { MAX_CANDIDATES_PER_SESSION, TOOL_EVENT_RETENTION_DAYS } from "../shared/constants.js";
 import { fileUriToPath, resolveSpoolPath } from "../shared/paths.js";
 import { redactSecrets } from "../shared/redact.js";
 import type { ToolEventRecord } from "../shared/types.js";
@@ -321,6 +321,11 @@ function processSpoolEvent(
     lastUserInput,
   });
 
+  let sessionCandidateCount =
+    conversationId !== "unknown"
+      ? repo.countCandidatesByConversation(repoId, conversationId)
+      : 0;
+
   for (const signal of signals) {
     let candidateInput = classifyAndDraft(signal, { repoId, conversationId });
     const existing = repo.findCandidateByFingerprint(repoId, candidateInput.fingerprint);
@@ -330,10 +335,19 @@ function processSpoolEvent(
         conversationId,
         existingOccurrenceCount: existing.occurrenceCount,
       });
+    } else if (
+      conversationId !== "unknown" &&
+      sessionCandidateCount >= MAX_CANDIDATES_PER_SESSION
+    ) {
+      // Respect the per-session candidate cap across multiple Stop turns in the same conversation.
+      counters.suppressedCandidates += 1;
+      continue;
     }
     const result = repo.upsertCandidate(candidateInput);
-    if (result.created) counters.createdCandidates += 1;
-    else if (result.suppressed) counters.suppressedCandidates += 1;
+    if (result.created) {
+      counters.createdCandidates += 1;
+      sessionCandidateCount += 1;
+    } else if (result.suppressed) counters.suppressedCandidates += 1;
     else counters.mergedCandidates += 1;
   }
 

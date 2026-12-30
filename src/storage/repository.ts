@@ -3,6 +3,13 @@ import { basename } from "node:path";
 import type { DatabaseSync, SQLOutputValue } from "node:sqlite";
 import { GLOBAL_REPO_ID, TOOL_EVENT_RETENTION_DAYS } from "../shared/constants.js";
 import { computeRepoId, normalizeRepoPath, slugify } from "../shared/paths.js";
+import {
+  computeLessonSimilarity,
+  containsCjk,
+  extractCjkBigrams,
+  tokenizeMixedQuery,
+  type SimilarityQueryInput,
+} from "../shared/similarity.js";
 import type {
   AuditLogInput,
   AuditLogRecord,
@@ -13,6 +20,7 @@ import type {
   CandidateUpsertOptions,
   CandidateUpsertResult,
   IngestCursor,
+  LessonAnalytics,
   LessonInput,
   LessonListOptions,
   LessonRecord,
@@ -21,6 +29,8 @@ import type {
   LessonStatus,
   LessonTier,
   RepoRecord,
+  SignalType,
+  SimilarLessonMatch,
   StorageStats,
   ToolEventInput,
   ToolEventRecord,
@@ -31,10 +41,11 @@ type SqlParam = string | number;
 
 const REPO_PRIORITY_BOOST = 1000;
 const MATCH_SCORE_BASE = 100;
+const BIGRAM_SCORE_BASE = 40;
 const MAX_SEARCH_LIMIT = 50;
 const DEFAULT_SEARCH_LIMIT = 10;
 const MAX_CANDIDATE_SCAN = 200;
-const CJK_RE = /[\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff\uac00-\ud7af]/;
+const DEFAULT_STALE_RULE_DAYS = 14;
 
 const LIKE_FIELDS = [
   { column: "title", weight: 6 },
@@ -134,21 +145,7 @@ function clampLimit(limit: number | undefined, fallback: number, max: number): n
 }
 
 function tokenizeQuery(query: string): string[] {
-  if (typeof query !== "string" || !query.trim()) return [];
-  const matches = query.match(/[\p{L}\p{N}]+/gu);
-  if (!matches) return [];
-  const tokens: string[] = [];
-  const seen = new Set<string>();
-  for (const match of matches) {
-    const token = match.trim();
-    if (!token) continue;
-    const key = token.toLowerCase();
-    if (seen.has(key)) continue;
-    seen.add(key);
-    tokens.push(token);
-    if (tokens.length >= 16) break;
-  }
-  return tokens;
+  return tokenizeMixedQuery(query, 16);
 }
 
 function quoteFtsTerm(term: string): string {
@@ -157,10 +154,6 @@ function quoteFtsTerm(term: string): string {
 
 function escapeLikePattern(value: string): string {
   return value.replace(/[\\%_]/g, (char) => `\\${char}`);
-}
-
-function containsCjk(text: string): boolean {
-  return CJK_RE.test(text);
 }
 
 function mapRepoRow(row: SqlRow): RepoRecord {
@@ -219,6 +212,7 @@ function mapCandidateRow(row: SqlRow): CandidateRecord {
 }
 
 function mapLessonRow(row: SqlRow): LessonRecord {
+  const rawVersion = rowNumber(row, "version");
   return {
     rowid: rowNumber(row, "rowid"),
     id: rowString(row, "id"),
@@ -233,6 +227,8 @@ function mapLessonRow(row: SqlRow): LessonRecord {
     targetPath: rowString(row, "target_path"),
     contentHash: rowString(row, "content_hash"),
     sourceCandidateId: rowString(row, "source_candidate_id"),
+    version: rawVersion >= 1 ? Math.trunc(rawVersion) : 1,
+    supersededBy: rowString(row, "superseded_by"),
     hitCount: rowNumber(row, "hit_count"),
     lastHitAt: rowNullableString(row, "last_hit_at"),
     status: rowString(row, "status") as LessonStatus,
@@ -659,6 +655,11 @@ export class AutoSkillRepository {
     const tags = normalizeTags(input.tags);
     const targetPath = input.targetPath ?? "";
     const status = input.status ?? "active";
+    const version =
+      typeof input.version === "number" && Number.isFinite(input.version) && input.version >= 1
+        ? Math.trunc(input.version)
+        : 1;
+    const supersededBy = input.supersededBy?.trim() ?? "";
     const contentHash = computeContentHash({
       tier: input.tier,
       title: input.title,
@@ -673,8 +674,8 @@ export class AutoSkillRepository {
         `INSERT INTO lessons
            (id, repo_id, tier, slug, title, problem, error_signature, solution,
             tags_json, tags_text, target_path, content_hash, source_candidate_id,
-            hit_count, last_hit_at, status, created_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, NULL, ?, ?, ?)`,
+            version, superseded_by, hit_count, last_hit_at, status, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, NULL, ?, ?, ?)`,
       )
       .run(
         id,
@@ -690,6 +691,8 @@ export class AutoSkillRepository {
         targetPath,
         contentHash,
         input.sourceCandidateId ?? "",
+        version,
+        supersededBy,
         status,
         now,
         now,
@@ -709,6 +712,80 @@ export class AutoSkillRepository {
       )
       .get(repoId, slug);
     return row ? mapLessonRow(row) : null;
+  }
+
+  findActiveLessonsBySlug(repoId: string, slug: string, tier?: LessonTier): LessonRecord[] {
+    if (tier) {
+      return this.db
+        .prepare(
+          "SELECT * FROM lessons WHERE repo_id = ? AND slug = ? AND tier = ? AND status = 'active' ORDER BY version DESC, updated_at DESC, rowid DESC",
+        )
+        .all(repoId, slug, tier)
+        .map(mapLessonRow);
+    }
+    return this.db
+      .prepare(
+        "SELECT * FROM lessons WHERE repo_id = ? AND slug = ? AND status = 'active' ORDER BY version DESC, updated_at DESC, rowid DESC",
+      )
+      .all(repoId, slug)
+      .map(mapLessonRow);
+  }
+
+  findLessonByContentHash(repoId: string, contentHash: string): LessonRecord | null {
+    const row = this.db
+      .prepare(
+        "SELECT * FROM lessons WHERE repo_id = ? AND content_hash = ? AND status = 'active' ORDER BY updated_at DESC, rowid DESC LIMIT 1",
+      )
+      .get(repoId, contentHash);
+    return row ? mapLessonRow(row) : null;
+  }
+
+  supersedeLesson(oldLessonId: string, newLessonId: string): LessonRecord | null {
+    if (!oldLessonId || !newLessonId || oldLessonId === newLessonId) return null;
+    const result = this.db
+      .prepare(
+        "UPDATE lessons SET status = 'superseded', superseded_by = ?, updated_at = ? WHERE id = ?",
+      )
+      .run(newLessonId, toIsoTimestamp(), oldLessonId);
+    if (Number(result.changes) === 0) return null;
+    return this.getLesson(oldLessonId);
+  }
+
+  getLessonHistory(lessonId: string): LessonRecord[] {
+    const pivot = this.getLesson(lessonId);
+    if (!pivot) return [];
+    const visited = new Set<string>([pivot.id]);
+
+    // Walk backward to predecessors that were superseded by the current node.
+    const predecessors: LessonRecord[] = [];
+    let currentId = pivot.id;
+    for (let depth = 0; depth < 50; depth += 1) {
+      const prevRow = this.db
+        .prepare(
+          "SELECT * FROM lessons WHERE superseded_by = ? ORDER BY version DESC, rowid DESC LIMIT 1",
+        )
+        .get(currentId);
+      if (!prevRow) break;
+      const prev = mapLessonRow(prevRow);
+      if (visited.has(prev.id)) break;
+      visited.add(prev.id);
+      predecessors.unshift(prev);
+      currentId = prev.id;
+    }
+
+    // Walk forward along superseded_by links.
+    const successors: LessonRecord[] = [];
+    let nextId = pivot.supersededBy;
+    for (let depth = 0; depth < 50 && nextId; depth += 1) {
+      if (visited.has(nextId)) break;
+      const next = this.getLesson(nextId);
+      if (!next) break;
+      visited.add(next.id);
+      successors.push(next);
+      nextId = next.supersededBy;
+    }
+
+    return [...predecessors, pivot, ...successors];
   }
 
   updateLesson(
@@ -759,6 +836,13 @@ export class AutoSkillRepository {
     }
     if (patch.sourceCandidateId !== undefined) {
       setText("source_candidate_id", patch.sourceCandidateId);
+    }
+    if (patch.version !== undefined && Number.isFinite(patch.version) && patch.version >= 1) {
+      assignments.push("version = ?");
+      params.push(Math.trunc(patch.version));
+    }
+    if (patch.supersededBy !== undefined) {
+      setText("superseded_by", patch.supersededBy);
     }
     if (patch.status !== undefined) setText("status", patch.status);
 
@@ -885,6 +969,47 @@ export class AutoSkillRepository {
     return this.db.prepare(sql).all(...params);
   }
 
+  private queryBigramLike(
+    terms: string[],
+    status: LessonStatus | "all",
+    tier: LessonTier | undefined,
+    repoId: string | undefined,
+    includeGlobal: boolean,
+  ): SqlRow[] {
+    if (terms.length === 0) return [];
+    const where: string[] = [];
+    const params: SqlParam[] = [];
+    if (status !== "all") {
+      where.push("l.status = ?");
+      params.push(status);
+    }
+    if (tier) {
+      where.push("l.tier = ?");
+      params.push(tier);
+    }
+    this.appendRepoFilter(where, params, repoId, includeGlobal, "l");
+
+    const termClauses: string[] = [];
+    for (const term of terms.slice(0, 16)) {
+      const pattern = `%${escapeLikePattern(term.toLowerCase())}%`;
+      const fieldClauses: string[] = [];
+      for (const field of LIKE_FIELDS) {
+        fieldClauses.push(`LOWER(l.${field.column}) LIKE ? ESCAPE '\\'`);
+        params.push(pattern);
+      }
+      termClauses.push(`(${fieldClauses.join(" OR ")})`);
+    }
+    where.push(`(${termClauses.join(" OR ")})`);
+    const sql = `
+      SELECT l.*
+      FROM lessons l
+      WHERE ${where.join(" AND ")}
+      ORDER BY l.updated_at DESC, l.rowid DESC
+      LIMIT ${MAX_CANDIDATE_SCAN}
+    `;
+    return this.db.prepare(sql).all(...params);
+  }
+
   private computeLikeScore(lesson: LessonRecord, tokens: string[]): number {
     let score = 0;
     const title = lesson.title.toLowerCase();
@@ -903,6 +1028,62 @@ export class AutoSkillRepository {
       if (solution.includes(needle)) score += 1;
     }
     return score;
+  }
+
+  private computeBigramMatch(
+    lesson: LessonRecord,
+    cjkBigrams: string[],
+    nonCjkTokens: string[],
+  ): { score: number; matchedCjk: number; coverage: number } {
+    const title = lesson.title.toLowerCase();
+    const slug = lesson.slug.toLowerCase();
+    const errorSignature = lesson.errorSignature.toLowerCase();
+    const problem = lesson.problem.toLowerCase();
+    const tagsText = lesson.tags.join(" ").toLowerCase();
+    const solution = lesson.solution.toLowerCase();
+
+    let rawScore = 0;
+    let matchedCjk = 0;
+    let matchedNonCjk = 0;
+
+    const scoreNeedle = (needle: string): number => {
+      let s = 0;
+      if (title.includes(needle)) s += 5;
+      if (slug.includes(needle)) s += 3;
+      if (errorSignature.includes(needle)) s += 3;
+      if (problem.includes(needle)) s += 2;
+      if (tagsText.includes(needle)) s += 2;
+      if (solution.includes(needle)) s += 1;
+      return s;
+    };
+
+    for (const gram of cjkBigrams) {
+      const s = scoreNeedle(gram.toLowerCase());
+      if (s > 0) {
+        matchedCjk += 1;
+        rawScore += s;
+      }
+    }
+    for (const token of nonCjkTokens) {
+      const s = scoreNeedle(token.toLowerCase());
+      if (s > 0) {
+        matchedNonCjk += 1;
+        rawScore += s * 1.25;
+      }
+    }
+
+    const totalTerms = cjkBigrams.length + nonCjkTokens.length;
+    const coverage = totalTerms > 0 ? (matchedCjk + matchedNonCjk) / totalTerms : 0;
+    return {
+      score: rawScore * coverage,
+      matchedCjk,
+      coverage,
+    };
+  }
+
+  private hitBoost(lesson: LessonRecord): number {
+    if (!lesson.hitCount || lesson.hitCount <= 0) return 0;
+    return Math.min(2, Math.log1p(lesson.hitCount) * 0.5);
   }
 
   searchLessons(query: string, options: LessonSearchOptions = {}): LessonSearchResult[] {
@@ -929,7 +1110,10 @@ export class AutoSkillRepository {
           const lesson = mapLessonRow(row);
           const relevance = Math.max(0, -rowNumber(row, "bm25_score"));
           const score =
-            MATCH_SCORE_BASE + relevance + this.repoBoost(lesson, options.repoId);
+            MATCH_SCORE_BASE +
+            relevance +
+            this.hitBoost(lesson) +
+            this.repoBoost(lesson, options.repoId);
           merged.set(lesson.id, { lesson, score, fts: true, like: false });
         }
       } catch {
@@ -937,6 +1121,7 @@ export class AutoSkillRepository {
       }
     }
 
+    let exactLikeCount = 0;
     if (hasCjk || merged.size === 0) {
       try {
         const rows = this.queryLike(
@@ -946,22 +1131,64 @@ export class AutoSkillRepository {
           options.repoId,
           includeGlobal,
         );
+        exactLikeCount = rows.length;
         for (const row of rows) {
           const lesson = mapLessonRow(row);
           const score =
             MATCH_SCORE_BASE +
             this.computeLikeScore(lesson, tokens) +
+            this.hitBoost(lesson) +
             this.repoBoost(lesson, options.repoId);
           const existing = merged.get(lesson.id);
           if (existing) {
             existing.like = true;
-            existing.score = Math.max(existing.score, score);
+            existing.score = Math.max(existing.score, score) + 10;
           } else {
             merged.set(lesson.id, { lesson, score, fts: false, like: true });
           }
         }
       } catch {
         // Ignore LIKE fallback failures and return whatever FTS produced.
+      }
+    }
+
+    // CJK bigram fallback: handles paraphrased or non-contiguous CJK phrasing
+    // (e.g. "Windows卸载目录占用" matching "Windows 卸载时目录被进程占用").
+    if (hasCjk && exactLikeCount < limit) {
+      const cjkText = tokens.filter(containsCjk).join(" ");
+      const cjkBigrams = extractCjkBigrams(cjkText, 16);
+      if (cjkBigrams.length > 0) {
+        try {
+          const rows = this.queryBigramLike(
+            [...cjkBigrams, ...ftsTokens],
+            status,
+            options.tier,
+            options.repoId,
+            includeGlobal,
+          );
+          for (const row of rows) {
+            const lesson = mapLessonRow(row);
+            const match = this.computeBigramMatch(lesson, cjkBigrams, ftsTokens);
+            if (match.matchedCjk === 0 || match.coverage < 0.35) continue;
+            const score =
+              BIGRAM_SCORE_BASE +
+              match.score +
+              this.hitBoost(lesson) +
+              this.repoBoost(lesson, options.repoId);
+            const existing = merged.get(lesson.id);
+            if (existing) {
+              existing.like = true;
+              // Boost an FTS match that also matches CJK bigrams so mixed queries rank higher.
+              existing.score = existing.fts
+                ? existing.score + match.score + 15
+                : Math.max(existing.score, score);
+            } else {
+              merged.set(lesson.id, { lesson, score, fts: false, like: true });
+            }
+          }
+        } catch {
+          // Ignore bigram fallback errors.
+        }
       }
     }
 
@@ -998,6 +1225,51 @@ export class AutoSkillRepository {
         matchType,
       };
     });
+  }
+
+  findSimilarLessons(
+    query: SimilarityQueryInput,
+    options: {
+      repoId?: string;
+      tier?: LessonTier;
+      includeGlobal?: boolean;
+      excludeLessonId?: string;
+      minSimilarity?: number;
+      limit?: number;
+    } = {},
+  ): SimilarLessonMatch[] {
+    const minSimilarity =
+      typeof options.minSimilarity === "number" && Number.isFinite(options.minSimilarity)
+        ? Math.max(0, Math.min(1, options.minSimilarity))
+        : 0.28;
+    const limit = clampLimit(options.limit, 3, 20);
+    const pool = this.listLessons({
+      repoId: options.repoId,
+      tier: options.tier,
+      status: "active",
+      includeGlobal: options.includeGlobal !== false,
+      limit: MAX_CANDIDATE_SCAN,
+    });
+    const matches: SimilarLessonMatch[] = [];
+    for (const lesson of pool) {
+      if (options.excludeLessonId && lesson.id === options.excludeLessonId) continue;
+      const scored = computeLessonSimilarity(query, lesson);
+      if (scored.similarity >= minSimilarity) {
+        matches.push({
+          lesson,
+          similarity: scored.similarity,
+          reason: scored.reason,
+        });
+      }
+    }
+    matches.sort((a, b) => {
+      const sameRepoA = options.repoId && a.lesson.repoId === options.repoId ? 0.05 : 0;
+      const sameRepoB = options.repoId && b.lesson.repoId === options.repoId ? 0.05 : 0;
+      const scoreDiff = b.similarity + sameRepoB - (a.similarity + sameRepoA);
+      if (Math.abs(scoreDiff) > 1e-6) return scoreDiff;
+      return b.lesson.updatedAt.localeCompare(a.lesson.updatedAt);
+    });
+    return matches.slice(0, limit);
   }
 
   listLessons(options: LessonListOptions = {}): LessonRecord[] {
@@ -1090,6 +1362,116 @@ export class AutoSkillRepository {
         repoParams,
       ),
       auditLogs: this.countRows("SELECT COUNT(*) AS c FROM audit_log" + repoWhere, repoParams),
+    };
+  }
+
+  getAnalytics(
+    repoId?: string,
+    opts?: { staleDays?: number; topLimit?: number; referenceTime?: Date | string },
+  ): LessonAnalytics {
+    const scoped = repoId !== undefined;
+    const repoWhere = scoped ? " WHERE repo_id = ?" : "";
+    const repoAnd = scoped ? " AND repo_id = ?" : "";
+    const repoParams: SqlParam[] = repoId !== undefined ? [repoId] : [];
+
+    const tierCounts: Record<LessonTier, number> = { rule: 0, skill: 0, memory: 0 };
+    const tierRows = this.db
+      .prepare(
+        `SELECT tier, COUNT(*) AS c FROM lessons WHERE status = 'active'${repoAnd} GROUP BY tier`,
+      )
+      .all(...repoParams);
+    for (const row of tierRows) {
+      const tier = rowString(row, "tier") as LessonTier;
+      if (tier === "rule" || tier === "skill" || tier === "memory") {
+        tierCounts[tier] = rowNumber(row, "c");
+      }
+    }
+
+    const candidateCounts: Record<CandidateStatus, number> = {
+      pending: 0,
+      approved_rule: 0,
+      approved_skill: 0,
+      approved_memory: 0,
+      dismissed: 0,
+    };
+    const statusRows = this.db
+      .prepare(`SELECT status, COUNT(*) AS c FROM candidates${repoWhere} GROUP BY status`)
+      .all(...repoParams);
+    for (const row of statusRows) {
+      const status = rowString(row, "status") as CandidateStatus;
+      if (status in candidateCounts) {
+        candidateCounts[status] = rowNumber(row, "c");
+      }
+    }
+
+    const signalCounts: Record<SignalType, number> = {
+      error_fix_loop: 0,
+      user_correction: 0,
+      multi_step_workflow: 0,
+    };
+    const signalRows = this.db
+      .prepare(`SELECT signal_type, COUNT(*) AS c FROM candidates${repoWhere} GROUP BY signal_type`)
+      .all(...repoParams);
+    for (const row of signalRows) {
+      const signal = rowString(row, "signal_type") as SignalType;
+      if (signal in signalCounts) {
+        signalCounts[signal] = rowNumber(row, "c");
+      }
+    }
+
+    const approvedTotal =
+      candidateCounts.approved_rule +
+      candidateCounts.approved_skill +
+      candidateCounts.approved_memory;
+    const decidedTotal = approvedTotal + candidateCounts.dismissed;
+    const acceptanceRate =
+      decidedTotal > 0 ? Number((approvedTotal / decidedTotal).toFixed(4)) : null;
+
+    const hitRow = this.db
+      .prepare(`SELECT COALESCE(SUM(hit_count), 0) AS total_hits FROM lessons${repoWhere}`)
+      .get(...repoParams);
+    const totalHits = hitRow ? rowNumber(hitRow, "total_hits") : 0;
+
+    const topLimit = clampLimit(opts?.topLimit, 5, 20);
+    const topHitLessons = this.db
+      .prepare(
+        `SELECT * FROM lessons WHERE status = 'active' AND hit_count > 0${repoAnd} ORDER BY hit_count DESC, updated_at DESC LIMIT ?`,
+      )
+      .all(...repoParams, topLimit)
+      .map(mapLessonRow);
+
+    const staleDays =
+      typeof opts?.staleDays === "number" && Number.isFinite(opts.staleDays)
+        ? Math.max(0, opts.staleDays)
+        : DEFAULT_STALE_RULE_DAYS;
+    const refMs =
+      opts?.referenceTime instanceof Date
+        ? opts.referenceTime.getTime()
+        : typeof opts?.referenceTime === "string"
+          ? Date.parse(opts.referenceTime)
+          : Date.now();
+    const cutoffIso = new Date(
+      (Number.isNaN(refMs) ? Date.now() : refMs) - staleDays * 86_400_000,
+    ).toISOString();
+    const staleRuleLessons = this.db
+      .prepare(
+        `SELECT * FROM lessons
+         WHERE status = 'active' AND tier = 'rule'${repoAnd}
+           AND hit_count = 0 AND updated_at <= ?
+         ORDER BY updated_at ASC LIMIT 10`,
+      )
+      .all(...repoParams, cutoffIso)
+      .map(mapLessonRow);
+
+    return {
+      repoId: repoId ?? null,
+      tierCounts,
+      candidateCounts,
+      signalCounts,
+      acceptanceRate,
+      totalHits,
+      topHitLessons,
+      staleRuleLessons,
     };
   }
 

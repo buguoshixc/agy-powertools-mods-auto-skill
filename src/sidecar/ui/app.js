@@ -40,6 +40,9 @@
     archive_lesson: "归档记忆",
     restore_lesson: "恢复记忆",
     delete_lesson: "删除记忆",
+    demote_lesson: "降级资产",
+    demote_cleanup_agents_md: "清理 AGENTS.md 条目",
+    import_lesson_pack: "导入经验包",
   };
   var TARGET_MODES = [
     { value: "rule_file", label: "Rule 文件（.agents/rules/）" },
@@ -68,6 +71,13 @@
     lessonStatus: "active",
     lessonFormOpen: false,
     lessonEdits: {},
+    lessonHistories: {},
+    lessonHistoryOpen: {},
+    demoteForms: {},
+    demotePreviews: {},
+    packPanelOpen: false,
+    packImportText: "",
+    packImportPreview: null,
     confirmDeleteLessonId: "",
     manualDraft: { title: "", problem: "", solution: "", errorSignature: "", tags: "", tier: "memory" },
     auditLogs: [],
@@ -216,10 +226,16 @@
       data = null;
     }
     if (!response.ok) {
-      var message = data && typeof data.error === "string" ? data.error : "HTTP " + response.status;
+      var message =
+        data && typeof data.message === "string"
+          ? data.message
+          : data && typeof data.error === "string"
+            ? data.error
+            : "HTTP " + response.status;
       if (response.status === 401) message = "未授权：Sidecar Token 缺失或无效";
       var failure = new Error(message);
       failure.status = response.status;
+      failure.data = data;
       throw failure;
     }
     return data || {};
@@ -315,6 +331,8 @@
   function hasOpenInteractiveState() {
     return (
       Object.keys(state.lessonEdits).length > 0 ||
+      Object.keys(state.demoteForms).length > 0 ||
+      state.packPanelOpen ||
       Boolean(state.confirmDeleteLessonId) ||
       Boolean(state.confirmRollbackAuditId)
     );
@@ -362,7 +380,7 @@
     return diff > 0 ? diff : 0;
   }
 
-  function buildPromotionPayload(candidate) {
+  function buildPromotionPayload(candidate, includeConflictGuard) {
     var draft = ensureDraft(candidate);
     var repo = findRepoById(candidate.repoId);
     if (!repo && state.overview && state.overview.activeRepo) repo = state.overview.activeRepo;
@@ -371,12 +389,22 @@
       slug: draft.slug,
       markdownContent: draft.markdownContent,
     };
+    if (draft.supersedesLessonId) payload.supersedesLessonId = draft.supersedesLessonId;
     if (repo && repo.rootPath) payload.repoPath = repo.rootPath;
     if (draft.targetMode === "rule_file" || draft.targetMode === "agents_md_block") {
       payload.targetTier = "rule";
       payload.ruleMode = draft.targetMode;
     } else {
       payload.targetTier = draft.targetMode;
+    }
+    if (includeConflictGuard) {
+      var preview = state.previews[candidate.id];
+      if (preview && Object.prototype.hasOwnProperty.call(preview, "baseContentHash")) {
+        payload.expectedBaseHash = preview.baseContentHash;
+      }
+      if (preview && Object.prototype.hasOwnProperty.call(preview, "managedEntryHash")) {
+        payload.expectedManagedEntryHash = preview.managedEntryHash;
+      }
     }
     return payload;
   }
@@ -603,16 +631,32 @@
       var result = await apiRequest(
         "POST",
         "/api/candidates/" + encodeURIComponent(candidateId) + "/apply",
-        { body: buildPromotionPayload(candidate) },
+        { body: buildPromotionPayload(candidate, true) },
       );
       delete state.previews[candidateId];
       delete state.drafts[candidateId];
       var summary = result.targetRelativePath
         ? "已落盘：" + result.targetRelativePath
         : "已写入本地 Memory（未修改仓库文件）";
+      if (result.mergedWithExternalChanges) {
+        summary += "（已安全合并 AGENTS.md 的外部修改）";
+      }
+      if (Array.isArray(result.supersededLessonIds) && result.supersededLessonIds.length > 0) {
+        summary += "；已自动替代旧版本 (" + result.supersededLessonIds.length + ")";
+      }
       if (result.backupPath) summary += "；已备份原文件：" + result.backupPath;
       setNotice("success", summary);
     } catch (error) {
+      if (error && error.status === 409 && error.data && error.data.latestPreview) {
+        state.previews[candidateId] = error.data.latestPreview;
+        setNotice(
+          "error",
+          "检测到目标文件在预览后被外部修改（409 冲突），已自动刷新最新 Diff，请核对后重新确认落盘。",
+        );
+        setPending("apply:" + candidateId, false);
+        render();
+        return;
+      }
       reportError(error);
     }
     setPending("apply:" + candidateId, false);
@@ -783,6 +827,194 @@
       reportError(error);
     }
     setPending("delete-lesson:" + lessonId, false);
+    await refreshAll();
+  }
+
+  async function handleToggleLessonHistory(lessonId) {
+    if (state.lessonHistoryOpen[lessonId]) {
+      delete state.lessonHistoryOpen[lessonId];
+      render();
+      return;
+    }
+    setPending("history:" + lessonId, true);
+    render();
+    try {
+      var res = await apiRequest(
+        "GET",
+        "/api/lessons/" + encodeURIComponent(lessonId) + "/history",
+      );
+      state.lessonHistories[lessonId] = Array.isArray(res.history) ? res.history : [];
+      state.lessonHistoryOpen[lessonId] = true;
+    } catch (error) {
+      reportError(error);
+    }
+    setPending("history:" + lessonId, false);
+    render();
+  }
+
+  function startLessonDemote(lesson) {
+    if (state.demoteForms[lesson.id]) {
+      delete state.demoteForms[lesson.id];
+      delete state.demotePreviews[lesson.id];
+      render();
+      return;
+    }
+    state.demoteForms[lesson.id] = {
+      targetTier: lesson.tier === "rule" ? "skill" : "memory",
+      removeSourceEntry: lesson.tier === "rule" && lesson.targetPath === "AGENTS.md",
+    };
+    delete state.demotePreviews[lesson.id];
+    render();
+  }
+
+  async function handleDemotePreview(lessonId) {
+    var form = state.demoteForms[lessonId];
+    if (!form) return;
+    setPending("demote-preview:" + lessonId, true);
+    render();
+    try {
+      var preview = await apiRequest(
+        "POST",
+        "/api/lessons/" + encodeURIComponent(lessonId) + "/demote-preview",
+        { body: { targetTier: form.targetTier, removeSourceEntry: Boolean(form.removeSourceEntry) } },
+      );
+      state.demotePreviews[lessonId] = preview;
+      setNotice("info", "已生成降级预演：目标层级 " + (TIER_LABELS[form.targetTier] || form.targetTier));
+    } catch (error) {
+      reportError(error);
+    }
+    setPending("demote-preview:" + lessonId, false);
+    render();
+  }
+
+  async function handleDemoteApply(lessonId) {
+    var form = state.demoteForms[lessonId];
+    if (!form) return;
+    setPending("demote-apply:" + lessonId, true);
+    render();
+    try {
+      var result = await apiRequest(
+        "POST",
+        "/api/lessons/" + encodeURIComponent(lessonId) + "/demote",
+        { body: { targetTier: form.targetTier, removeSourceEntry: Boolean(form.removeSourceEntry) } },
+      );
+      delete state.demoteForms[lessonId];
+      delete state.demotePreviews[lessonId];
+      delete state.lessonHistories[lessonId];
+      var msg =
+        "已降级为 " +
+        (TIER_LABELS[form.targetTier] || form.targetTier) +
+        "（原版本已标记 superseded）";
+      if (result.sourceCleanupRelativePath) {
+        msg += "；已安全清理 " + result.sourceCleanupRelativePath + " 中的托管条目并备份";
+      }
+      setNotice("success", msg);
+    } catch (error) {
+      reportError(error);
+    }
+    setPending("demote-apply:" + lessonId, false);
+    await refreshAll();
+  }
+
+  async function handleExportPack() {
+    setPending("export-pack", true);
+    render();
+    try {
+      var query = { includeGlobal: "true" };
+      if (state.activeRepoId) query.repoId = state.activeRepoId;
+      if (state.lessonTier) query.tier = state.lessonTier;
+      var res = await apiRequest("GET", "/api/packs/export", { query: query });
+      var pack = res.pack || res;
+      var jsonText = JSON.stringify(pack, null, 2) + "\n";
+      var blob = new Blob([jsonText], { type: "application/json;charset=utf-8" });
+      var url = URL.createObjectURL(blob);
+      var link = document.createElement("a");
+      link.href = url;
+      var slugPart =
+        pack.sourceRepoName
+          ? String(pack.sourceRepoName).toLowerCase().replace(/[^a-z0-9-]+/g, "-").replace(/^-+|-+$/g, "")
+          : "lessons";
+      link.download = "auto-skill-pack-" + (slugPart || "lessons") + ".json";
+      document.body.appendChild(link);
+      link.click();
+      document.body.removeChild(link);
+      window.setTimeout(function () {
+        URL.revokeObjectURL(url);
+      }, 1000);
+      setNotice(
+        "success",
+        "已导出脱敏经验包（共 " + formatNumber(pack.count || 0) + " 条活跃经验，不含密钥与本地绝对路径）",
+      );
+    } catch (error) {
+      reportError(error);
+    }
+    setPending("export-pack", false);
+    render();
+  }
+
+  async function handlePackImportPreview() {
+    if (!state.packImportText.trim()) {
+      setNotice("error", "请先粘贴经验包 JSON 或选择本地 JSON 文件");
+      render();
+      return;
+    }
+    setPending("import-pack-preview", true);
+    render();
+    try {
+      var body = { pack: state.packImportText };
+      var activeRepo = state.activeRepoId ? findRepoById(state.activeRepoId) : null;
+      if (activeRepo && activeRepo.rootPath) body.repoPath = activeRepo.rootPath;
+      else if (state.activeRepoId) body.repoId = state.activeRepoId;
+      var preview = await apiRequest("POST", "/api/packs/import-preview", { body: body });
+      state.packImportPreview = preview;
+      setNotice(
+        "info",
+        "导入预演完成：将直接入库 " +
+          formatNumber(preview.willImportMemory || 0) +
+          " 条 Memory，排队待审 " +
+          formatNumber(preview.willQueueCandidates || 0) +
+          " 条 Rule/Skill，跳过重复 " +
+          formatNumber(preview.willSkipDuplicates || 0) +
+          " 条",
+      );
+    } catch (error) {
+      reportError(error);
+    }
+    setPending("import-pack-preview", false);
+    render();
+  }
+
+  async function handlePackImportApply() {
+    if (!state.packImportText.trim()) return;
+    setPending("import-pack-apply", true);
+    render();
+    try {
+      var body = { pack: state.packImportText };
+      var activeRepo = state.activeRepoId ? findRepoById(state.activeRepoId) : null;
+      if (activeRepo && activeRepo.rootPath) body.repoPath = activeRepo.rootPath;
+      else if (state.activeRepoId) body.repoId = state.activeRepoId;
+      var result = await apiRequest("POST", "/api/packs/import", { body: body });
+      state.packImportPreview = null;
+      state.packImportText = "";
+      state.packPanelOpen = false;
+      setNotice(
+        "success",
+        "经验包导入完成：入库 Memory " +
+          formatNumber(result.importedMemoryCount || 0) +
+          " 条，新增待审候选 " +
+          formatNumber(result.queuedCandidateCount || 0) +
+          " 条，跳过重复 " +
+          formatNumber(result.skippedDuplicateCount || 0) +
+          " 条（未修改任何仓库文件）",
+      );
+      if ((result.queuedCandidateCount || 0) > 0) {
+        state.activeTab = "candidates";
+        state.candidateStatus = "pending";
+      }
+    } catch (error) {
+      reportError(error);
+    }
+    setPending("import-pack-apply", false);
     await refreshAll();
   }
 
@@ -1440,6 +1672,58 @@
       card.appendChild(fixSection);
     }
 
+    if (
+      candidate.status === "pending" &&
+      Array.isArray(candidate.similarLessons) &&
+      candidate.similarLessons.length > 0
+    ) {
+      var simBox = el("div", cls("similar-box"));
+      simBox.appendChild(el("span", cls("card-section-title"), "检测到相似已有经验（可复用 Slug 升级版本）"));
+      candidate.similarLessons.forEach(function (match) {
+        var row = el("div", cls("similar-row"));
+        var info = el("div", cls("similar-info"));
+        info.appendChild(
+          el(
+            "span",
+            cls("badge") + " " + tierBadgeClass(match.tier),
+            (TIER_LABELS[match.tier] || match.tier) + " v" + formatNumber(match.version || 1),
+          ),
+        );
+        info.appendChild(el("span", cls("similar-title"), match.title || match.slug));
+        info.appendChild(
+          el(
+            "span",
+            cls("badge") + " " + cls("badge-muted"),
+            "相似度 " + Math.round((Number(match.similarity) || 0) * 100) + "%",
+          ),
+        );
+        row.appendChild(info);
+
+        var reuseBtn = el("button", cls("button") + " " + cls("button-small"), "复用 Slug 升级");
+        reuseBtn.setAttribute("type", "button");
+        reuseBtn.addEventListener("click", function () {
+          draft.slug = match.slug || "";
+          draft.supersedesLessonId = match.id || "";
+          if (match.tier === "skill") draft.targetMode = "skill";
+          else if (match.tier === "rule") {
+            draft.targetMode = match.targetPath === "AGENTS.md" ? "agents_md_block" : "rule_file";
+          } else {
+            draft.targetMode = "memory";
+          }
+          updateDraftDirty(draft);
+          state.expanded[candidate.id] = true;
+          setNotice(
+            "info",
+            "已填入既有 Slug（" + (match.slug || "") + "），确认落盘后将自动标记旧版本为 superseded。",
+          );
+          render();
+        });
+        row.appendChild(reuseBtn);
+        simBox.appendChild(row);
+      });
+      card.appendChild(simBox);
+    }
+
     var actions = el("div", cls("card-actions"));
     var tierSelect = el("select", cls("select"));
     tierSelect.setAttribute("aria-label", "目标层级");
@@ -1779,6 +2063,11 @@
         TIER_LABELS[lesson.tier] || lesson.tier,
       ),
     );
+    if (Number(lesson.version) > 1) {
+      badges.appendChild(
+        el("span", cls("badge") + " " + cls("badge-primary"), "v" + formatNumber(lesson.version)),
+      );
+    }
     if (lesson.status && lesson.status !== "active") {
       badges.appendChild(
         el(
@@ -1860,6 +2149,20 @@
     actions.appendChild(editBtn);
 
     if (lesson.status === "active") {
+      if (lesson.tier === "rule" || lesson.tier === "skill") {
+        var demoteOpen = Boolean(state.demoteForms[lesson.id]);
+        var demoteToggleBtn = el(
+          "button",
+          cls("button") + " " + cls("button-small"),
+          demoteOpen ? "收起降级" : "降级…",
+        );
+        demoteToggleBtn.setAttribute("type", "button");
+        demoteToggleBtn.addEventListener("click", function () {
+          startLessonDemote(lesson);
+        });
+        actions.appendChild(demoteToggleBtn);
+      }
+
       var archiveBusy = isPending("archive:" + lesson.id);
       var archiveBtn = el(
         "button",
@@ -1885,6 +2188,22 @@
         void handleRestoreLesson(lesson.id);
       });
       actions.appendChild(restoreBtn);
+    }
+
+    if (Number(lesson.version) > 1 || lesson.supersededBy) {
+      var historyBusy = isPending("history:" + lesson.id);
+      var historyOpen = Boolean(state.lessonHistoryOpen[lesson.id]);
+      var historyBtn = el(
+        "button",
+        cls("button") + " " + cls("button-small"),
+        historyBusy ? "加载中…" : historyOpen ? "收起版本链" : "版本历史",
+      );
+      historyBtn.setAttribute("type", "button");
+      if (historyBusy) historyBtn.setAttribute("disabled", "");
+      historyBtn.addEventListener("click", function () {
+        void handleToggleLessonHistory(lesson.id);
+      });
+      actions.appendChild(historyBtn);
     }
 
     var deleteBusy = isPending("delete-lesson:" + lesson.id);
@@ -1935,6 +2254,129 @@
       confirmActions.appendChild(cancelDelBtn);
       confirmBar.appendChild(confirmActions);
       card.appendChild(confirmBar);
+    }
+
+    if (state.lessonHistoryOpen[lesson.id]) {
+      var historyList = state.lessonHistories[lesson.id] || [];
+      var historyBox = el("div", cls("history-box"));
+      historyBox.appendChild(
+        el("span", cls("card-section-title"), "版本演进链（共 " + historyList.length + " 个版本）"),
+      );
+      historyList.forEach(function (node) {
+        var row = el("div", cls("history-row"));
+        row.appendChild(
+          el("span", cls("badge") + " " + tierBadgeClass(node.tier), "v" + formatNumber(node.version || 1) + " · " + (TIER_LABELS[node.tier] || node.tier)),
+        );
+        row.appendChild(
+          el(
+            "span",
+            cls("badge") + " " + cls(node.status === "active" ? "badge-ok" : "badge-muted"),
+            LESSON_STATUS_LABELS[node.status] || node.status,
+          ),
+        );
+        row.appendChild(el("span", cls("history-title"), node.title || node.slug));
+        row.appendChild(el("span", cls("toolbar-label"), formatTime(node.updatedAt)));
+        historyBox.appendChild(row);
+      });
+      card.appendChild(historyBox);
+    }
+
+    var demoteForm = state.demoteForms[lesson.id];
+    if (demoteForm) {
+      var demoteBox = el("div", cls("demote-box"));
+      demoteBox.appendChild(
+        el(
+          "span",
+          cls("card-section-title"),
+          "降级此资产以释放常驻 Rule 预算（旧版本自动标记 superseded）",
+        ),
+      );
+      var demoteControls = el("div", cls("card-actions"));
+      var demoteSelect = el("select", cls("select"));
+      demoteSelect.setAttribute("aria-label", "降级目标层级");
+      var demoteTargets =
+        lesson.tier === "rule"
+          ? [
+              { value: "skill", label: "降级为 Skill（按需加载）" },
+              { value: "memory", label: "降级为 Memory（仅本地检索）" },
+            ]
+          : [{ value: "memory", label: "降级为 Memory（仅本地检索）" }];
+      demoteTargets.forEach(function (opt) {
+        var option = el("option", "", opt.label);
+        option.value = opt.value;
+        if (opt.value === demoteForm.targetTier) option.setAttribute("selected", "");
+        demoteSelect.appendChild(option);
+      });
+      demoteSelect.addEventListener("change", function () {
+        demoteForm.targetTier = demoteSelect.value;
+        delete state.demotePreviews[lesson.id];
+        render();
+      });
+      demoteControls.appendChild(demoteSelect);
+
+      if (lesson.tier === "rule" && lesson.targetPath === "AGENTS.md") {
+        var cleanLabel = el("label", cls("checkbox-label"));
+        var cleanBox = el("input", cls("checkbox"));
+        cleanBox.setAttribute("type", "checkbox");
+        cleanBox.checked = Boolean(demoteForm.removeSourceEntry);
+        cleanBox.addEventListener("change", function () {
+          demoteForm.removeSourceEntry = cleanBox.checked;
+          delete state.demotePreviews[lesson.id];
+          render();
+        });
+        cleanLabel.appendChild(cleanBox);
+        cleanLabel.appendChild(el("span", "", "同时清理 AGENTS.md 中的托管条目（自动备份）"));
+        demoteControls.appendChild(cleanLabel);
+      }
+
+      var dpBusy = isPending("demote-preview:" + lesson.id);
+      var dpBtn = el(
+        "button",
+        cls("button") + " " + cls("button-secondary") + " " + cls("button-small"),
+        dpBusy ? "预演中…" : "预览降级",
+      );
+      dpBtn.setAttribute("type", "button");
+      if (dpBusy) dpBtn.setAttribute("disabled", "");
+      dpBtn.addEventListener("click", function () {
+        void handleDemotePreview(lesson.id);
+      });
+      demoteControls.appendChild(dpBtn);
+
+      var daBusy = isPending("demote-apply:" + lesson.id);
+      var daBtn = el(
+        "button",
+        cls("button") + " " + cls("button-primary") + " " + cls("button-small"),
+        daBusy ? "降级中…" : "确认降级",
+      );
+      daBtn.setAttribute("type", "button");
+      if (daBusy) daBtn.setAttribute("disabled", "");
+      daBtn.addEventListener("click", function () {
+        void handleDemoteApply(lesson.id);
+      });
+      demoteControls.appendChild(daBtn);
+      demoteBox.appendChild(demoteControls);
+
+      var dp = state.demotePreviews[lesson.id];
+      if (dp && dp.promotionPreview) {
+        demoteBox.appendChild(renderPreview(dp.promotionPreview));
+        if (dp.sourceCleanupDiff) {
+          var cleanupNote = el("div", cls("preview"));
+          cleanupNote.appendChild(
+            el("span", cls("preview-label"), "AGENTS.md 托管条目清理 Diff"),
+          );
+          var cDiff = el("div", cls("diff"));
+          dp.sourceCleanupDiff
+            .replace(/\r\n/g, "\n")
+            .replace(/\n$/, "")
+            .split("\n")
+            .forEach(function (line) {
+              cDiff.appendChild(el("span", diffLineClass(line), line));
+            });
+          cleanupNote.appendChild(cDiff);
+          demoteBox.appendChild(cleanupNote);
+        }
+      }
+      card.appendChild(demoteBox);
     }
 
     return card;
@@ -1997,6 +2439,7 @@
     statusSelect.setAttribute("aria-label", "按状态筛选记忆");
     var lessonStatusOptions = [
       { value: "active", label: "活跃 (active)" },
+      { value: "superseded", label: "已替代 (superseded)" },
       { value: "archived", label: "已归档 (archived)" },
       { value: "all", label: "全部状态 (all)" },
     ];
@@ -2028,8 +2471,34 @@
       render();
     });
     toolbar.appendChild(toggleBtn);
+
+    var exportBusy = isPending("export-pack");
+    var exportBtn = el(
+      "button",
+      cls("button") + " " + cls("button-small"),
+      exportBusy ? "导出中…" : "导出经验包",
+    );
+    exportBtn.setAttribute("type", "button");
+    if (exportBusy) exportBtn.setAttribute("disabled", "");
+    exportBtn.addEventListener("click", function () {
+      void handleExportPack();
+    });
+    toolbar.appendChild(exportBtn);
+
+    var importToggleBtn = el(
+      "button",
+      cls("button") + " " + cls("button-small"),
+      state.packPanelOpen ? "收起导入" : "导入经验包",
+    );
+    importToggleBtn.setAttribute("type", "button");
+    importToggleBtn.addEventListener("click", function () {
+      state.packPanelOpen = !state.packPanelOpen;
+      render();
+    });
+    toolbar.appendChild(importToggleBtn);
     panel.appendChild(toolbar);
 
+    if (state.packPanelOpen) panel.appendChild(renderPackImportPanel());
     if (state.lessonFormOpen) panel.appendChild(renderManualForm());
 
     if (state.lessons.length === 0) {
@@ -2534,8 +3003,196 @@
     return section;
   }
 
+  function renderPackImportPanel() {
+    var box = el("section", cls("section"));
+    box.appendChild(el("h3", cls("section-title"), "导入脱敏经验包（JSON）"));
+    box.appendChild(
+      el(
+        "p",
+        cls("section-note"),
+        "Memory 直接写入本地 SQLite；Rule 与 Skill 将进入「待审候选」由你逐一预览确认，绝不静默写入仓库文件。",
+      ),
+    );
+
+    var fileInput = el("input", cls("input"));
+    fileInput.setAttribute("type", "file");
+    fileInput.setAttribute("accept", ".json,application/json");
+    fileInput.setAttribute("aria-label", "选择经验包 JSON 文件");
+    fileInput.addEventListener("change", function () {
+      var file = fileInput.files && fileInput.files[0];
+      if (!file) return;
+      var reader = new FileReader();
+      reader.addEventListener("load", function () {
+        state.packImportText = typeof reader.result === "string" ? reader.result : "";
+        state.packImportPreview = null;
+        render();
+      });
+      reader.readAsText(file, "utf-8");
+    });
+    box.appendChild(buildField("从本地 JSON 文件加载", fileInput));
+
+    var textArea = el("textarea", cls("textarea"));
+    textArea.setAttribute("rows", "5");
+    textArea.setAttribute("aria-label", "经验包 JSON 内容");
+    textArea.setAttribute("placeholder", "粘贴 auto-skill-pack-*.json 内容…");
+    textArea.value = state.packImportText;
+    textArea.addEventListener("input", function () {
+      state.packImportText = textArea.value;
+      state.packImportPreview = null;
+    });
+    box.appendChild(buildField("经验包 JSON", textArea));
+
+    var actions = el("div", cls("form-actions"));
+    var prevBusy = isPending("import-pack-preview");
+    var prevBtn = el(
+      "button",
+      cls("button") + " " + cls("button-secondary") + " " + cls("button-small"),
+      prevBusy ? "预演中…" : "预演导入",
+    );
+    prevBtn.setAttribute("type", "button");
+    if (prevBusy) prevBtn.setAttribute("disabled", "");
+    prevBtn.addEventListener("click", function () {
+      void handlePackImportPreview();
+    });
+    actions.appendChild(prevBtn);
+
+    var applyBusy = isPending("import-pack-apply");
+    var applyBtn = el(
+      "button",
+      cls("button") + " " + cls("button-primary") + " " + cls("button-small"),
+      applyBusy ? "导入中…" : "确认导入",
+    );
+    applyBtn.setAttribute("type", "button");
+    if (applyBusy || !state.packImportText.trim()) applyBtn.setAttribute("disabled", "");
+    applyBtn.addEventListener("click", function () {
+      void handlePackImportApply();
+    });
+    actions.appendChild(applyBtn);
+    box.appendChild(actions);
+
+    if (state.packImportPreview && Array.isArray(state.packImportPreview.items)) {
+      var preview = state.packImportPreview;
+      var summary = el("div", cls("preview"));
+      summary.appendChild(
+        el(
+          "p",
+          cls("section-note"),
+          "共 " +
+            formatNumber(preview.total) +
+            " 条：直接入库 Memory " +
+            formatNumber(preview.willImportMemory) +
+            " · 待审 Rule/Skill " +
+            formatNumber(preview.willQueueCandidates) +
+            " · 跳过重复 " +
+            formatNumber(preview.willSkipDuplicates),
+        ),
+      );
+      preview.items.forEach(function (item) {
+        var row = el("div", cls("history-row"));
+        var actionBadge =
+          item.action === "skip_duplicate"
+            ? "badge-muted"
+            : item.action === "import_memory"
+              ? "badge-ok"
+              : "badge-primary";
+        var actionText =
+          item.action === "skip_duplicate"
+            ? "跳过重复"
+            : item.action === "import_memory"
+              ? "入库 Memory"
+              : "进入待审";
+        row.appendChild(el("span", cls("badge") + " " + cls(actionBadge), actionText));
+        row.appendChild(
+          el("span", cls("badge") + " " + tierBadgeClass(item.tier), TIER_LABELS[item.tier] || item.tier),
+        );
+        row.appendChild(el("span", cls("history-title"), item.title));
+        summary.appendChild(row);
+      });
+      box.appendChild(summary);
+    }
+
+    return box;
+  }
+
+  function renderAnalyticsSection() {
+    var section = el("section", cls("section"));
+    section.appendChild(el("h3", cls("section-title"), "效能分析与规则健康度"));
+    var analytics = state.overview && state.overview.analytics ? state.overview.analytics : null;
+    if (!analytics) {
+      section.appendChild(el("p", cls("muted-note"), "暂无效能分析数据。"));
+      return section;
+    }
+
+    var tierCounts = analytics.tierCounts || { rule: 0, skill: 0, memory: 0 };
+    var acceptText =
+      typeof analytics.acceptanceRate === "number"
+        ? Math.round(analytics.acceptanceRate * 100) + "%"
+        : "—";
+    var grid = el("div", cls("stats-grid"));
+    [
+      { label: "活跃 Rule", value: formatNumber(tierCounts.rule || 0) },
+      { label: "活跃 Skill", value: formatNumber(tierCounts.skill || 0) },
+      { label: "活跃 Memory", value: formatNumber(tierCounts.memory || 0) },
+      { label: "累计命中", value: formatNumber(analytics.totalHits || 0) },
+      { label: "候选采纳率", value: acceptText },
+      { label: "零命中陈旧 Rule", value: formatNumber((analytics.staleRuleLessons || []).length) },
+    ].forEach(function (item) {
+      var cell = el("div", cls("stat"));
+      cell.appendChild(el("span", cls("stat-label"), item.label));
+      cell.appendChild(el("span", cls("stat-value"), item.value));
+      grid.appendChild(cell);
+    });
+    section.appendChild(grid);
+
+    var topHits = Array.isArray(analytics.topHitLessons) ? analytics.topHitLessons : [];
+    if (topHits.length > 0) {
+      var topBox = el("div", cls("analytics-block"));
+      topBox.appendChild(el("span", cls("card-section-title"), "高频命中经验 Top " + topHits.length));
+      topHits.forEach(function (lesson) {
+        var row = el("div", cls("history-row"));
+        row.appendChild(
+          el("span", cls("badge") + " " + tierBadgeClass(lesson.tier), TIER_LABELS[lesson.tier] || lesson.tier),
+        );
+        row.appendChild(el("span", cls("history-title"), lesson.title));
+        row.appendChild(
+          el("span", cls("badge") + " " + cls("badge-ok"), "命中 " + formatNumber(lesson.hitCount)),
+        );
+        topBox.appendChild(row);
+      });
+      section.appendChild(topBox);
+    }
+
+    var staleRules = Array.isArray(analytics.staleRuleLessons) ? analytics.staleRuleLessons : [];
+    if (staleRules.length > 0) {
+      var staleBox = el("div", cls("analytics-block"));
+      staleBox.appendChild(
+        el("span", cls("card-section-title"), "建议降级的低频 Rule（长期零命中，占用常驻上下文）"),
+      );
+      staleRules.forEach(function (lesson) {
+        var row = el("div", cls("history-row"));
+        row.appendChild(el("span", cls("badge") + " " + cls("badge-warn"), lesson.slug));
+        row.appendChild(el("span", cls("history-title"), lesson.title));
+        var jumpBtn = el("button", cls("button") + " " + cls("button-small"), "前往降级");
+        jumpBtn.setAttribute("type", "button");
+        jumpBtn.addEventListener("click", function () {
+          state.activeTab = "assets";
+          state.lessonTier = "rule";
+          state.lessonStatus = "active";
+          startLessonDemote(lesson);
+          void loadLessons().then(render);
+        });
+        row.appendChild(jumpBtn);
+        staleBox.appendChild(row);
+      });
+      section.appendChild(staleBox);
+    }
+
+    return section;
+  }
+
   function renderDiagnosticsPanel(panel) {
     panel.appendChild(renderBudgetSection());
+    panel.appendChild(renderAnalyticsSection());
     panel.appendChild(renderStatsSection());
     panel.appendChild(renderRecentToolEventsSection());
     panel.appendChild(renderAuditSection());

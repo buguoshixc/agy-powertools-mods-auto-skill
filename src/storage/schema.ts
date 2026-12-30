@@ -133,4 +133,16 @@ export const MIGRATIONS: readonly Migration[] = [
         ON tool_events(created_at);
     `,
   },
+  {
+    version: 2,
+    name: "lesson_lineage_and_versioning",
+    sql: `
+      ALTER TABLE lessons ADD COLUMN version INTEGER NOT NULL DEFAULT 1;
+      ALTER TABLE lessons ADD COLUMN superseded_by TEXT NOT NULL DEFAULT '';
+      CREATE INDEX IF NOT EXISTS idx_lessons_repo_slug_status
+        ON lessons(repo_id, slug, status);
+      CREATE INDEX IF NOT EXISTS idx_lessons_superseded_by
+        ON lessons(superseded_by);
+    `,
+  },
 ];

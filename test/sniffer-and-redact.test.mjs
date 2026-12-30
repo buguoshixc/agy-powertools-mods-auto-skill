@@ -1156,4 +1156,64 @@ describe("sniffer/processor", () => {
     assert.equal(statusAfterCompact.pendingBytes, 0);
     assert.equal(typeof statusAfterCompact.offsetUpdatedAt, "string");
   });
+
+  test("enforces MAX_CANDIDATES_PER_SESSION across multiple Stop turns in the same conversation", (t) => {
+    const dataDir = nextDir("session-cap");
+    const repoPath = nextDir("session-cap-repo");
+    const repo = openTestRepo(t, dataDir);
+    const hookOpts = makeHookLine(dataDir);
+    const conversationId = "conv-multi-turn-cap";
+
+    const directives = [
+      "不要再用 npm 了，以后一律改用 pnpm 安装依赖",
+      "禁止直接使用 console.log，改用 logger.info 记录日志",
+      "不要用 yarn，必须使用 corepack pnpm 运行构建",
+      "不要再用 mocha，以后必须使用 node --test 跑单测",
+    ];
+
+    for (let i = 0; i < directives.length; i += 1) {
+      const result = handleHookPayload(
+        JSON.stringify({
+          conversationId,
+          workspacePaths: [repoPath],
+          cwd: repoPath,
+          transcriptPath: "",
+          hookEventName: "Stop",
+          lastUserInput: directives[i],
+          terminationReason: "NO_TOOL_CALL",
+          fullyIdle: true,
+        }),
+        "Stop",
+        hookOpts,
+      );
+      assert.equal(result.spooled, true);
+    }
+
+    const drained = drainSpool({ dataDir, repo });
+    assert.equal(drained.processedEvents, 4);
+    assert.equal(drained.createdCandidates, 3);
+    assert.equal(drained.suppressedCandidates, 1);
+    const repoRecord = repo.getRepoByRootPath(repoPath);
+    assert.equal(repo.countCandidatesByConversation(repoRecord.repoId, conversationId), 3);
+
+    // Repeating an already-captured directive in the same conversation still merges & increments occurrenceCount.
+    handleHookPayload(
+      JSON.stringify({
+        conversationId,
+        workspacePaths: [repoPath],
+        cwd: repoPath,
+        transcriptPath: "",
+        hookEventName: "Stop",
+        lastUserInput: directives[0],
+        terminationReason: "NO_TOOL_CALL",
+        fullyIdle: true,
+      }),
+      "Stop",
+      hookOpts,
+    );
+    const repeated = drainSpool({ dataDir, repo });
+    assert.equal(repeated.createdCandidates, 0);
+    assert.equal(repeated.mergedCandidates, 1);
+    assert.equal(repo.countCandidatesByConversation(repoRecord.repoId, conversationId), 3);
+  });
 });

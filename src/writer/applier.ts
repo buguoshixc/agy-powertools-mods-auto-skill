@@ -1,4 +1,4 @@
-import { randomBytes } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import {
   closeSync,
   copyFileSync,
@@ -59,6 +59,9 @@ export interface PromotionRequest {
   markdownContent?: string;
   tags?: string[];
   candidateId?: string;
+  supersedesLessonId?: string;
+  expectedBaseHash?: string | null;
+  expectedManagedEntryHash?: string | null;
   home?: string;
 }
 
@@ -67,6 +70,8 @@ export interface PromotionPreview {
   targetRelativePath: string | null;
   targetAbsolutePath: string | null;
   exists: boolean;
+  baseContentHash: string | null;
+  managedEntryHash: string | null;
   nextContent: string;
   unifiedDiff: string;
   budgetBefore: RepoRulesBudgetReport | null;
@@ -80,6 +85,64 @@ export interface PromotionResult {
   targetRelativePath: string | null;
   backupPath: string | null;
   unifiedDiff: string;
+  supersededLessonIds: string[];
+  mergedWithExternalChanges: boolean;
+}
+
+export class PromotionConflictError extends Error {
+  readonly code = "PROMOTION_CONFLICT";
+  readonly targetRelativePath: string;
+  readonly expectedBaseHash: string | null;
+  readonly currentBaseHash: string | null;
+  readonly latestPreview: PromotionPreview;
+
+  constructor(opts: {
+    targetRelativePath: string;
+    expectedBaseHash: string | null;
+    currentBaseHash: string | null;
+    latestPreview: PromotionPreview;
+    message?: string;
+  }) {
+    super(
+      opts.message ??
+        `Target file changed externally since preview: ${opts.targetRelativePath}. Please re-preview the diff before applying.`,
+    );
+    this.name = "PromotionConflictError";
+    this.targetRelativePath = opts.targetRelativePath;
+    this.expectedBaseHash = opts.expectedBaseHash;
+    this.currentBaseHash = opts.currentBaseHash;
+    this.latestPreview = opts.latestPreview;
+  }
+}
+
+export interface DemotionRequest {
+  lessonId: string;
+  dataDir: string;
+  targetTier: "skill" | "memory";
+  slug?: string;
+  removeSourceEntry?: boolean;
+  home?: string;
+}
+
+export interface DemotionPreview {
+  sourceLesson: LessonRecord;
+  targetTier: "skill" | "memory";
+  promotionPreview: PromotionPreview;
+  sourceCleanupRelativePath: string | null;
+  sourceCleanupDiff: string;
+  warnings: string[];
+}
+
+export interface DemotionResult {
+  ok: true;
+  sourceLesson: LessonRecord;
+  newLesson: LessonRecord;
+  targetRelativePath: string | null;
+  backupPath: string | null;
+  unifiedDiff: string;
+  sourceCleanupRelativePath: string | null;
+  sourceCleanupBackupPath: string | null;
+  sourceCleanupDiff: string;
 }
 
 export interface RollbackOptions {
@@ -441,6 +504,69 @@ export function updateAgentsMdManagedSection(
   return `${existingContent}${separator}${block}\n`;
 }
 
+function sha256Text(text: string): string {
+  return createHash("sha256").update(text, "utf8").digest("hex");
+}
+
+function extractManagedEntryHash(existingContent: string, slug: string): string | null {
+  const startIndex = existingContent.indexOf(MANAGED_SECTION_START);
+  const endIndex =
+    startIndex >= 0
+      ? existingContent.indexOf(MANAGED_SECTION_END, startIndex + MANAGED_SECTION_START.length)
+      : -1;
+  if (startIndex < 0 || endIndex < 0) return null;
+  const body = existingContent.slice(startIndex + MANAGED_SECTION_START.length, endIndex);
+  const parsed = parseManagedEntries(body);
+  const entry = parsed.entries.find((item) => item.slug === slug);
+  return entry ? sha256Text(entry.content.trim()) : null;
+}
+
+export function removeAgentsMdManagedEntry(
+  existingContent: string,
+  slug: string,
+): { nextContent: string; removed: boolean } {
+  const startIndex = existingContent.indexOf(MANAGED_SECTION_START);
+  const endIndex =
+    startIndex >= 0
+      ? existingContent.indexOf(MANAGED_SECTION_END, startIndex + MANAGED_SECTION_START.length)
+      : -1;
+
+  if (startIndex < 0 && existingContent.includes(MANAGED_SECTION_END)) {
+    throw new Error("AGENTS.md contains an unmatched agy-auto-skill managed section end marker");
+  }
+  if (startIndex >= 0 && endIndex < 0) {
+    throw new Error("AGENTS.md contains an unmatched agy-auto-skill managed section start marker");
+  }
+  if (startIndex < 0 || endIndex < 0) {
+    return { nextContent: existingContent, removed: false };
+  }
+
+  const body = existingContent.slice(startIndex + MANAGED_SECTION_START.length, endIndex);
+  const parsed = parseManagedEntries(body);
+  const remaining = parsed.entries.filter((entry) => entry.slug !== slug);
+  if (remaining.length === parsed.entries.length) {
+    return { nextContent: existingContent, removed: false };
+  }
+
+  const before = existingContent.slice(0, startIndex);
+  const after = existingContent.slice(endIndex + MANAGED_SECTION_END.length);
+
+  if (remaining.length === 0 && !parsed.preamble && !parsed.postamble) {
+    const trimmedBefore = before.replace(/\n+$/, "");
+    const trimmedAfter = after.replace(/^\n+/, "");
+    if (!trimmedBefore && !trimmedAfter) return { nextContent: "", removed: true };
+    if (!trimmedBefore) return { nextContent: `${trimmedAfter}`, removed: true };
+    if (!trimmedAfter) return { nextContent: `${trimmedBefore}\n`, removed: true };
+    return { nextContent: `${trimmedBefore}\n\n${trimmedAfter}`, removed: true };
+  }
+
+  const rendered = remaining.map((entry) => renderManagedEntry(entry.slug, entry.content));
+  if (parsed.preamble) rendered.unshift(parsed.preamble);
+  if (parsed.postamble) rendered.push(parsed.postamble);
+  const block = `${MANAGED_SECTION_START}\n${rendered.join("\n\n")}\n${MANAGED_SECTION_END}`;
+  return { nextContent: `${before}${block}${after}`, removed: true };
+}
+
 function readExistingTarget(target: ResolvedTarget): { exists: boolean; content: string } {
   try {
     const stats = lstatSync(target.absolutePath);
@@ -555,6 +681,11 @@ export function previewPromotion(req: PromotionRequest): PromotionPreview {
   }
 
   const existing = target ? readExistingTarget(target) : { exists: false, content: "" };
+  const baseContentHash = target && existing.exists ? sha256Text(existing.content) : null;
+  const managedEntryHash =
+    req.targetTier === "rule" && (req.ruleMode ?? "rule_file") === "agents_md_block"
+      ? extractManagedEntryHash(existing.content, slug)
+      : null;
   const nextContent = buildNextContent(req, fields, slug, target, existing.content);
   const unifiedDiff = target
     ? createUnifiedDiff(existing.content, nextContent, {
@@ -582,6 +713,8 @@ export function previewPromotion(req: PromotionRequest): PromotionPreview {
     targetRelativePath: target ? target.relativePath : null,
     targetAbsolutePath: target ? target.absolutePath : null,
     exists: existing.exists,
+    baseContentHash,
+    managedEntryHash,
     nextContent,
     unifiedDiff,
     budgetBefore,
@@ -600,6 +733,33 @@ export function applyPromotion(req: PromotionRequest, repo: AutoSkillRepository)
   const repoRoot = validateRepoRoot(req.repoRoot);
   const fields = sanitizeFields(req);
   const slug = resolveSlug(req, fields.title, req.targetTier !== "memory");
+
+  let mergedWithExternalChanges = false;
+  if (
+    req.expectedBaseHash !== undefined &&
+    preview.targetRelativePath !== null &&
+    preview.baseContentHash !== req.expectedBaseHash
+  ) {
+    const isAgentsMdBlock =
+      req.targetTier === "rule" && (req.ruleMode ?? "rule_file") === "agents_md_block";
+    if (
+      isAgentsMdBlock &&
+      req.expectedManagedEntryHash !== undefined &&
+      preview.managedEntryHash === req.expectedManagedEntryHash
+    ) {
+      // Only text outside this slug's managed entry changed in AGENTS.md;
+      // previewPromotion already re-merged our entry safely onto the latest disk file.
+      mergedWithExternalChanges = true;
+    } else {
+      throw new PromotionConflictError({
+        targetRelativePath: preview.targetRelativePath,
+        expectedBaseHash: req.expectedBaseHash,
+        currentBaseHash: preview.baseContentHash,
+        latestPreview: preview,
+      });
+    }
+  }
+
   const repoRecord = repo.upsertRepo({ rootPath: repoRoot });
   const repoId = repoRecord.repoId;
 
@@ -634,29 +794,26 @@ export function applyPromotion(req: PromotionRequest, repo: AutoSkillRepository)
 
     mkdirSync(dirname(target.absolutePath), { recursive: true });
     assertNoSymlinkAlongPath(repoRoot, target.absolutePath);
+    writeFileAtomically(target.absolutePath, preview.nextContent);
+  }
 
-    const tmpPath = join(
-      dirname(target.absolutePath),
-      `.${basename(target.absolutePath)}.tmp.${process.pid}.${randomBytes(6).toString("hex")}`,
-    );
-    try {
-      const fd = openSync(tmpPath, "wx", 0o644);
-      try {
-        writeFileSync(fd, preview.nextContent, "utf8");
-        fsyncSync(fd);
-      } finally {
-        closeSync(fd);
-      }
-      renameSync(tmpPath, target.absolutePath);
-    } catch (error) {
-      try {
-        unlinkSync(tmpPath);
-      } catch {
-        // Ignore cleanup failures so the original write error is preserved.
-      }
-      throw error;
+  // Track supersession lineage: replacing an active rule/skill with the same slug
+  // or explicitly superseding an existing lesson advances the version chain.
+  const predecessorsById = new Map<string, LessonRecord>();
+  if (req.supersedesLessonId) {
+    const explicit = repo.getLesson(req.supersedesLessonId);
+    if (explicit && explicit.repoId === repoId && explicit.status === "active") {
+      predecessorsById.set(explicit.id, explicit);
     }
   }
+  if (req.targetTier === "rule" || req.targetTier === "skill") {
+    for (const existingLesson of repo.findActiveLessonsBySlug(repoId, slug, req.targetTier)) {
+      predecessorsById.set(existingLesson.id, existingLesson);
+    }
+  }
+  const predecessors = [...predecessorsById.values()];
+  const maxPrevVersion = predecessors.reduce((max, item) => Math.max(max, item.version), 0);
+  const nextVersion = maxPrevVersion + 1;
 
   const lessonInput: LessonInput = {
     repoId,
@@ -669,9 +826,16 @@ export function applyPromotion(req: PromotionRequest, repo: AutoSkillRepository)
     tags: fields.tags,
     targetPath: preview.targetRelativePath ?? "",
     sourceCandidateId: req.candidateId ?? "",
+    version: nextVersion,
     status: "active",
   };
   const lesson = repo.insertLesson(lessonInput);
+
+  const supersededLessonIds: string[] = [];
+  for (const prev of predecessors) {
+    const updatedPrev = repo.supersedeLesson(prev.id, lesson.id);
+    if (updatedPrev) supersededLessonIds.push(prev.id);
+  }
 
   if (req.candidateId) {
     const status: CandidateStatus =
@@ -691,6 +855,9 @@ export function applyPromotion(req: PromotionRequest, repo: AutoSkillRepository)
     detail: {
       tier: req.targetTier,
       slug,
+      version: lesson.version,
+      supersededLessonIds,
+      mergedWithExternalChanges,
       targetRelativePath: preview.targetRelativePath,
       ruleMode: req.targetTier === "rule" ? (req.ruleMode ?? "rule_file") : undefined,
       candidateId: req.candidateId,
@@ -710,6 +877,197 @@ export function applyPromotion(req: PromotionRequest, repo: AutoSkillRepository)
     targetRelativePath: preview.targetRelativePath,
     backupPath,
     unifiedDiff: preview.unifiedDiff,
+    supersededLessonIds,
+    mergedWithExternalChanges,
+  };
+}
+
+function validateDemotionPair(sourceTier: LessonTier, targetTier: string): "skill" | "memory" {
+  if (targetTier !== "skill" && targetTier !== "memory") {
+    throw new Error(`Invalid demotion target tier: ${targetTier}`);
+  }
+  if (sourceTier === "memory") {
+    throw new Error("Memory lessons are already at the lowest tier and cannot be demoted");
+  }
+  if (sourceTier === "skill" && targetTier === "skill") {
+    throw new Error("Skill lessons can only be demoted to memory");
+  }
+  return targetTier;
+}
+
+function resolveDemotionContext(req: DemotionRequest, repo: AutoSkillRepository): {
+  sourceLesson: LessonRecord;
+  repoRoot: string;
+  targetTier: "skill" | "memory";
+  promotionReq: PromotionRequest;
+  cleanupTarget: ResolvedTarget | null;
+} {
+  const sourceLesson = repo.getLesson(req.lessonId);
+  if (!sourceLesson) {
+    throw new Error(`Lesson not found: ${req.lessonId}`);
+  }
+  if (sourceLesson.status !== "active") {
+    throw new Error(`Only active lessons can be demoted (current status: ${sourceLesson.status})`);
+  }
+  const targetTier = validateDemotionPair(sourceLesson.tier, req.targetTier);
+  const repoRecord = repo.getRepo(sourceLesson.repoId);
+  if (!repoRecord) {
+    throw new Error(`Repository record not found for lesson ${sourceLesson.id}`);
+  }
+  const repoRoot = validateRepoRoot(repoRecord.rootPath);
+  const slug = req.slug?.trim() || sourceLesson.slug || slugify(sourceLesson.title);
+
+  const promotionReq: PromotionRequest = {
+    repoRoot,
+    dataDir: req.dataDir,
+    targetTier,
+    slug,
+    title: sourceLesson.title,
+    problemSummary: sourceLesson.problem,
+    errorSignature: sourceLesson.errorSignature,
+    resolutionSummary: sourceLesson.solution,
+    tags: sourceLesson.tags,
+    supersedesLessonId: sourceLesson.id,
+    home: req.home,
+  };
+
+  let cleanupTarget: ResolvedTarget | null = null;
+  if (
+    req.removeSourceEntry &&
+    sourceLesson.tier === "rule" &&
+    sourceLesson.targetPath === "AGENTS.md"
+  ) {
+    cleanupTarget = {
+      relativePath: "AGENTS.md",
+      absolutePath: join(repoRoot, "AGENTS.md"),
+    };
+    assertSafeTarget(repoRoot, cleanupTarget);
+  }
+
+  return { sourceLesson, repoRoot, targetTier, promotionReq, cleanupTarget };
+}
+
+export function previewDemotion(
+  req: DemotionRequest,
+  repo: AutoSkillRepository,
+): DemotionPreview {
+  const ctx = resolveDemotionContext(req, repo);
+  const promotionPreview = previewPromotion(ctx.promotionReq);
+  const warnings = [...promotionPreview.warnings];
+
+  let sourceCleanupRelativePath: string | null = null;
+  let sourceCleanupDiff = "";
+  if (ctx.cleanupTarget) {
+    const existing = readExistingTarget(ctx.cleanupTarget);
+    if (existing.exists) {
+      const removed = removeAgentsMdManagedEntry(existing.content, ctx.sourceLesson.slug);
+      if (removed.removed) {
+        sourceCleanupRelativePath = ctx.cleanupTarget.relativePath;
+        sourceCleanupDiff = createUnifiedDiff(existing.content, removed.nextContent, {
+          filePath: ctx.cleanupTarget.relativePath,
+        });
+        warnings.push(
+          `Will remove managed entry "${ctx.sourceLesson.slug}" from AGENTS.md (with automatic backup).`,
+        );
+      }
+    }
+  } else if (ctx.sourceLesson.targetPath && ctx.sourceLesson.targetPath !== "AGENTS.md") {
+    warnings.push(
+      `Previous file ${ctx.sourceLesson.targetPath} will remain untouched on disk; remove it manually if no longer needed.`,
+    );
+  }
+
+  return {
+    sourceLesson: ctx.sourceLesson,
+    targetTier: ctx.targetTier,
+    promotionPreview,
+    sourceCleanupRelativePath,
+    sourceCleanupDiff,
+    warnings,
+  };
+}
+
+export function applyDemotion(
+  req: DemotionRequest,
+  repo: AutoSkillRepository,
+): DemotionResult {
+  const ctx = resolveDemotionContext(req, repo);
+  const dataDirRaw = typeof req.dataDir === "string" ? req.dataDir.trim() : "";
+  if (!dataDirRaw) {
+    throw new Error("dataDir is required to demote a lesson");
+  }
+  const dataDir = resolve(dataDirRaw);
+
+  const promoted = applyPromotion(ctx.promotionReq, repo);
+
+  let sourceCleanupRelativePath: string | null = null;
+  let sourceCleanupBackupPath: string | null = null;
+  let sourceCleanupDiff = "";
+
+  if (ctx.cleanupTarget) {
+    assertSafeTarget(ctx.repoRoot, ctx.cleanupTarget);
+    const existing = readExistingTarget(ctx.cleanupTarget);
+    if (existing.exists) {
+      const removed = removeAgentsMdManagedEntry(existing.content, ctx.sourceLesson.slug);
+      if (removed.removed) {
+        const backupDir = resolveBackupDir(dataDir, ctx.sourceLesson.repoId);
+        mkdirSync(backupDir, { recursive: true });
+        const stamp = new Date().toISOString().replace(/[:.]/g, "-");
+        const suffix = randomBytes(4).toString("hex");
+        sourceCleanupBackupPath = join(
+          backupDir,
+          `${basename(ctx.cleanupTarget.absolutePath)}.${stamp}.${suffix}.bak`,
+        );
+        assertNoSymlinkAlongPath(resolve(dataDir, "backups"), sourceCleanupBackupPath);
+        copyFileSync(ctx.cleanupTarget.absolutePath, sourceCleanupBackupPath);
+
+        assertNoSymlinkAlongPath(ctx.repoRoot, ctx.cleanupTarget.absolutePath);
+        writeFileAtomically(ctx.cleanupTarget.absolutePath, removed.nextContent);
+        sourceCleanupRelativePath = ctx.cleanupTarget.relativePath;
+        sourceCleanupDiff = createUnifiedDiff(existing.content, removed.nextContent, {
+          filePath: ctx.cleanupTarget.relativePath,
+        });
+
+        repo.insertAuditLog({
+          repoId: ctx.sourceLesson.repoId,
+          action: "demote_cleanup_agents_md",
+          targetPath: ctx.cleanupTarget.absolutePath,
+          backupPath: sourceCleanupBackupPath,
+          detail: {
+            sourceLessonId: ctx.sourceLesson.id,
+            newLessonId: promoted.lesson.id,
+            removedSlug: ctx.sourceLesson.slug,
+            targetRelativePath: ctx.cleanupTarget.relativePath,
+          },
+        });
+      }
+    }
+  }
+
+  repo.insertAuditLog({
+    repoId: ctx.sourceLesson.repoId,
+    action: "demote_lesson",
+    targetPath: promoted.targetRelativePath ?? "",
+    backupPath: promoted.backupPath ?? "",
+    detail: {
+      sourceLessonId: ctx.sourceLesson.id,
+      sourceTier: ctx.sourceLesson.tier,
+      targetTier: ctx.targetTier,
+      newLessonId: promoted.lesson.id,
+      sourceCleanupRelativePath,
+    },
+  });
+
+  return {
+    ok: true,
+    sourceLesson: repo.getLesson(ctx.sourceLesson.id) ?? ctx.sourceLesson,
+    newLesson: promoted.lesson,
+    targetRelativePath: promoted.targetRelativePath,
+    backupPath: promoted.backupPath,
+    unifiedDiff: promoted.unifiedDiff,
+    sourceCleanupRelativePath,
+    sourceCleanupBackupPath,
+    sourceCleanupDiff,
   };
 }
 

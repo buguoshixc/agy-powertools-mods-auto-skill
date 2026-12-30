@@ -318,6 +318,20 @@ export function createAutoSkillMcpServer(
       const repoId = repoRecord?.repoId ?? GLOBAL_REPO_ID;
       const slug = slugify(title);
 
+      const similarLessons = repo
+        .findSimilarLessons(
+          { title, problem, solution, errorSignature, tags },
+          { repoId, includeGlobal: true, minSimilarity: 0.35, limit: 3 },
+        )
+        .map((item) => ({
+          id: item.lesson.id,
+          slug: item.lesson.slug,
+          tier: item.lesson.tier,
+          title: item.lesson.title,
+          similarity: item.similarity,
+          reason: item.reason,
+        }));
+
       if (tier === "memory") {
         const lesson = repo.insertLesson({
           repoId,
@@ -341,6 +355,7 @@ export function createAutoSkillMcpServer(
           repoId,
           lessonId: lesson.id,
           lesson,
+          similarLessons,
           message:
             "Recorded directly as an active Tier 3 memory lesson in SQLite. No repository file was modified.",
         });
@@ -399,6 +414,7 @@ export function createAutoSkillMcpServer(
         repoId,
         candidateId: candidate.id,
         candidate,
+        similarLessons,
         created: upserted.created,
         suppressed: upserted.suppressed,
         message,
@@ -417,11 +433,27 @@ export function createAutoSkillMcpServer(
         includeGlobal,
       });
       const suggestions = buildBudgetSuggestions(report);
+      const repoId = computeRepoId(report.repoRoot);
+      const analytics = repo.getAnalytics(repoId);
+      const staleRuleLessons = analytics.staleRuleLessons.map((lesson) => ({
+        id: lesson.id,
+        slug: lesson.slug,
+        title: lesson.title,
+        targetPath: lesson.targetPath,
+        hitCount: lesson.hitCount,
+        updatedAt: lesson.updatedAt,
+      }));
+      if (staleRuleLessons.length > 0) {
+        suggestions.push(
+          `Consider demoting ${staleRuleLessons.length} stale zero-hit rule lesson(s) into Skills or Tier 3 memory: ${staleRuleLessons.map((item) => item.slug).join(", ")}.`,
+        );
+      }
       return textResult({
         ...report,
         includeGlobal,
         suggestions,
         downgradeSuggestions: suggestions,
+        staleRuleLessons,
       });
     } catch (error) {
       return toolErrorResult(error);

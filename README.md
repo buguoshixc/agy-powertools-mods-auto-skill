@@ -4,7 +4,7 @@
 
 - 插件 ID：`agy-powertools-mods-auto-skill`
 - 仓库地址：https://github.com/buguoshixc/agy-powertools-mods-auto-skill
-- 版本：`0.1.0`（Phase 1）
+- 版本：`0.2.0`（Local-First Phase 2）
 - 运行环境：Node.js `>= 22.13.0`（使用内置 `node:sqlite` / FTS5，**零第三方运行时依赖**）
 - 许可证：MIT
 
@@ -45,13 +45,15 @@ Antigravity 2.0 任务执行
 | --- | --- | --- | --- | --- |
 | **Tier 1 · Rule** | 短小、强约束、每次任务都应加载的硬规则 | `.agents/rules/auto-skill-<slug>.md`，或 `AGENTS.md` 内由 `<!-- agy-auto-skill:start -->` / `<!-- agy-auto-skill:end -->` 包裹的托管块 | 单文件 `<= 24,000` 字节；全部 Rule 合计估算 `<= 20,000` tokens；达到 80% 即告警 | 简短的 `user_correction`；重复出现且非长堆栈的 `error_fix_loop` |
 | **Tier 2 · Progressive Skill** | 按需加载的多步骤流程 / 操作手册 | `.agents/skills/<slug>/SKILL.md`（含 `name` / `description` frontmatter） | 不占用常驻 Rule 预算，渐进式披露 | 多步工作流（`multi_step_workflow`）、长步骤用户纠正 |
-| **Tier 3 · Local SQLite FTS5 Memory** | 海量可检索的踩坑记忆库 | `<plugin_data>/auto-skill.db`（`lessons` + `lessons_fts`） | 本地 FTS5 全文检索（`unicode61`），中文/CJK 自动回退 `LIKE` 子串匹配并加权排序 | 环境类坑、长堆栈错误、用户直接记录的 `memory` 经验 |
+| **Tier 3 · Local SQLite FTS5 Memory** | 海量可检索的踩坑记忆库 | `<plugin_data>/auto-skill.db`（`lessons` + `lessons_fts`） | 本地 FTS5 全文检索（`unicode61`）+ 混合中英文分词与 CJK 2-gram（Bigram）加权回退 + 本地余弦相似度检测 | 环境类坑、长堆栈错误、用户直接记录的 `memory` 经验 |
 
 关键机制：
 
-- **三类信号识别**：`error_fix_loop`（报错 → 修复 → 验证通过）、`user_correction`（中英文纠正线索 + 具体技术实体）、`multi_step_workflow`（`NO_TOOL_CALL` 收尾且包含多步编辑/命令/验证或用户显式要求沉淀）。每次会话最多产生 3 条候选，并按指纹去重合并、支持冷却时间与已忽略抑制。
-- **Rule 预算守护**：`get_rules_budget` 与 Sidecar「预算与诊断」只读扫描工作区与全局规则文件，估算 CJK 感知 token 数，解析 `@[label](path)` include 引用，并在写入前模拟预算影响、给出降级建议。
-- **可审计**：所有落盘操作写入 SQLite `audit_log`，覆盖已有文件前自动备份到 `<plugin_data>/backups/<repoId>/`。
+- **三类信号识别与会话上限**：`error_fix_loop`（报错 → 修复 → 验证通过）、`user_correction`（中英文纠正线索 + 具体技术实体）、`multi_step_workflow`（`NO_TOOL_CALL` 收尾且包含多步编辑/命令/验证或用户显式要求沉淀）。跨多轮 `Stop` 事件严格遵守每次会话最多产生 3 条候选，按指纹去重合并、支持冷却时间与已忽略抑制。
+- **混合检索与相似经验提示**：支持中英文无空格混排查询（如 `Windows卸载目录占用`）与中文非连续改写（2-gram 回退）；在 Sidecar 待审卡片与 `record_lesson` 中自动提示相似已有经验，支持一键复用 Slug 升级版本。
+- **版本演进、降级与冲突安全合并**：覆盖同 Slug 资产或降级（Rule → Skill / Memory、Skill → Memory）时自动建立 `version` / `superseded_by` 演进链；降级 `AGENTS.md` 托管条目时支持自动清理并备份；预览与落盘间具备内容哈希冲突检测（HTTP 409 自动刷新最新 Diff），对 `AGENTS.md` 托管块外的并发修改执行冲突安全合并。
+- **脱敏经验包导入/导出**：支持导出不含密钥与本地绝对路径的 JSON 经验包；导入支持 Dry-run 预演，Memory 直接入库去重，Rule / Skill 仍只进入「待审候选」绝不静默写盘。
+- **Rule 预算守护与安全回滚**：`get_rules_budget` 与 Sidecar「预算与诊断」只读扫描工作区与全局规则文件，估算 CJK 感知 token 数、解析 `@[label](path)` 引用、识别长期零命中的陈旧 Rule；所有落盘操作记录 SQLite `audit_log` 并在覆盖前备份到 `<plugin_data>/backups/<repoId>/`，支持预览回滚 Diff 与二次安全备份回滚。
 
 ---
 
@@ -142,9 +144,9 @@ node scripts/install.mjs --home <dir> --node <node 可执行文件路径> --dry-
 2. 找到 **Auto-Skill (Powertools Mod)** 并启用。
 3. 在 Customizations / Sidecar 启动器中打开 **Auto-Skill** 侧边面板（Aux Pane，`SIDECAR_UI_ENTRYPOINT_AUX_PANE`）。
 4. 面板包含三个页签：
-   - **待审候选**：筛选 `pending` / 全部，编辑标题、Slug、Markdown 草稿，选择目标层级（Rule 文件 / `AGENTS.md` 托管块 / Skill / Memory），「预览 Diff」只读预演，「确认落盘」才写入并自动备份，「忽略」标记 `dismissed`。
-   - **记忆与资产**：搜索、按层级筛选、归档记忆，或手动记录新经验（Rule/Skill 仍进入待审候选，Memory 直接入库）。
-   - **预算与诊断**：Rule 上下文预算条与文件明细、本地 DB/Hook 统计、Spool 最近同步时间、只读 Powertools AI Providers 元数据预览。
+   - **待审候选**：筛选 `pending` / `dismissed` / 全部，支持批量勾选忽略与恢复待审、展示相似已有经验并一键复用 Slug 升级、编辑标题/Slug/Markdown 草稿、选择目标层级（Rule 文件 / `AGENTS.md` 托管块 / Skill / Memory）、「预览 Diff」只读预演、「确认落盘」带并发冲突保护与自动备份。
+   - **记忆与资产**：混合中英文与 Bigram 搜索、按层级/状态（`active` / `superseded` / `archived` / `all`）筛选、内联编辑/归档/恢复/删除（仅改 SQLite 不删仓库文件）、查看版本演进链、Rule/Skill 一键预演并降级、以及脱敏经验包导出/导入。
+   - **预算与诊断**：Rule 上下文预算条与文件明细、效能分析（层级分布、累计命中、候选采纳率、高频 Top 经验与长期零命中陈旧 Rule 降级入口）、Spool 实时字节状态、最近 Hook 捕获事件流、审计日志与一键安全回滚、以及只读 Powertools AI Providers 元数据预览。
 5. 点击「同步」可立即排空 Spool；Sidecar 运行期间也会通过文件监听与周期扫描自动排空。
 
 ---
@@ -245,14 +247,15 @@ node scripts/uninstall.mjs --purge-data
 
 ---
 
-## 10. Phase 2 路线图
+## 10. 演进路线图
+
+`v0.2.0` 已在保持**零运行时依赖、零外联**前提下完成本地检索增强（混合分词 + CJK Bigram + 本地余弦相似度）、版本演进链与 `superseded` 自动关联、Rule/Skill 安全降级、`AGENTS.md` 冲突安全合并、脱敏经验包导入/导出、安全备份回滚与效能分析面板。
+
+后续规划（Phase 3）：
 
 - **可选 LLM 蒸馏（显式联网开关）**：基于只读的 Powertools `ai-providers.json` 元数据，由用户显式选择提供商与模型，把候选草稿润色/归类为更高质量的 Rule / Skill；默认关闭，启用前明确披露网络目标与数据范围。
-- **语义检索与去重**：在 FTS5 基础上引入本地向量/混合检索与更精细的重复候选合并，进一步减少噪音候选。
-- **Skill 演进与替代**：记忆版本链、`superseded` 自动关联、过期 Rule 降级建议与 Skill 合并（merge）。
-- **跨仓库导入/导出与团队共享**：可选的脱敏经验包导入/导出、团队 Rule/Skill 分发格式，保持本地优先与显式确认。
-- **多写入者冲突安全合并**：更完善的 `AGENTS.md` 托管块并发合并与冲突提示。
-- **面板增强**：预算趋势、命中统计、候选质量反馈、按标签/仓库的检索分析与批量审阅。
+- **跨仓库 Skill 合并（Merge）与双向同步**：将多个相关候选或碎片 Skill 合并为单一结构化 Skill，并支持与仓库内手动编辑过的 `.agents/skills/*/SKILL.md` 进行双向变更比对。
+- **更细粒度的信号质量反馈**：根据用户采纳/忽略历史动态校准本地启发式置信度，进一步降低低价值候选噪音。
 
 ---
 
@@ -262,11 +265,12 @@ node scripts/uninstall.mjs --purge-data
 plugin.json / hooks.json / mcp_config.json     Antigravity 插件清单
 rules/AGENTS.md                                极简插件规则（<= 2 KiB、KV-cache 友好）
 sidecars/panel/                                Sidecar 面板启动器与 sidecar.json
-src/shared/                                    常量、类型、路径/安全工具、脱敏、Powertools 元数据只读解析
-src/storage/                                   SQLite schema/migrations、FTS5 仓库层
+src/shared/                                    常量、类型、路径/安全工具、脱敏、本地相似度、Powertools 元数据只读解析
+src/storage/                                   SQLite schema/migrations (v1/v2)、FTS5 + Bigram 仓库层与效能统计
 src/hooks/entry.ts                             轻量 Hook 入口（仅 Node 内置模块）
 src/sniffer/                                   transcript 增量读取、启发式信号识别、分类草稿、Spool 排空
-src/writer/                                    Rule/Skill 原子写入、预算扫描、Unified Diff
+src/writer/                                    Rule/Skill 原子写入、冲突安全合并、降级、安全回滚、预算扫描、Unified Diff
+src/transfer/                                  脱敏经验包导出与安全导入引擎
 src/mcp/                                       JSON-RPC stdio 协议与 3 个 MCP 工具
 src/sidecar/                                   回环 HTTP API + 静态安全 UI
 scripts/install.mjs / scripts/uninstall.mjs    跨平台安装/卸载脚本

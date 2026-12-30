@@ -1159,6 +1159,46 @@ body[data-agy-theme="dark"] {
   margin-top: 2px;
 }
 
+.ptmod-auto-skill-similar-box,
+.ptmod-auto-skill-history-box,
+.ptmod-auto-skill-demote-box,
+.ptmod-auto-skill-analytics-block {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 8px;
+  background: var(--ptmod-auto-skill-sidebar);
+  border: 1px solid var(--ptmod-auto-skill-border);
+  border-radius: 6px;
+}
+
+.ptmod-auto-skill-similar-row,
+.ptmod-auto-skill-history-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  font-size: 11.5px;
+}
+
+.ptmod-auto-skill-similar-info {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 5px;
+  flex: 1 1 160px;
+  min-width: 0;
+}
+
+.ptmod-auto-skill-similar-title,
+.ptmod-auto-skill-history-title {
+  flex: 1 1 120px;
+  min-width: 0;
+  overflow-wrap: anywhere;
+  font-weight: 600;
+}
+
 @media (max-width: 380px) {
   .ptmod-auto-skill-root {
     padding: 8px 8px 14px;

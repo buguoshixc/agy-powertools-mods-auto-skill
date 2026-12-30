@@ -1,5 +1,5 @@
 export const PLUGIN_ID = "agy-powertools-mods-auto-skill";
-export const PLUGIN_VERSION = "0.1.0";
+export const PLUGIN_VERSION = "0.2.0";
 
 export const RULE_FILE_MAX_BYTES = 24_000;
 export const RULES_AGGREGATE_TOKEN_BUDGET = 20_000;

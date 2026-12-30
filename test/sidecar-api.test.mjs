@@ -349,7 +349,7 @@ describe("sidecar HTTP server", () => {
     const overview = await api(`/api/overview?repoPath=${encodeURIComponent(tmpRepo)}`);
     assert.equal(overview.status, 200, overview.text);
     assert.equal(overview.json.pluginId, "agy-powertools-mods-auto-skill");
-    assert.equal(overview.json.version, "0.1.0");
+    assert.equal(overview.json.version, "0.2.0");
     assert.ok(Array.isArray(overview.json.repos));
     assert.ok(overview.json.activeRepo);
     assert.equal(overview.json.activeRepo.repoId, repoId);
@@ -1052,6 +1052,166 @@ describe("sidecar HTTP server", () => {
     assert.ok(diag.json.recentAuditLogs.length <= 5);
     assert.equal(typeof diag.json.spoolStatus.fileSizeBytes, "number");
     assert.equal(typeof diag.json.lastCapturedEventAt, "string");
+    assert.ok(diag.json.analytics);
+    assert.equal(typeof diag.json.analytics.totalHits, "number");
+  });
+
+  test("Phase 2 E2E: conflict 409, similarity hints, history, demotion, and sanitized pack transfer", async () => {
+    const repoId = computeRepoId(tmpRepo);
+
+    // 1. Create and apply a rule into AGENTS.md managed block.
+    const cand1 = await api("/api/lessons", {
+      method: "POST",
+      body: {
+        title: "Phase 2 Managed Rule",
+        problem: "Deployment build misses typecheck step",
+        solution: "Run npm run typecheck before npm run build",
+        errorSignature: "ERR_DEPLOY_TYPECHECK",
+        tags: ["build", "typecheck"],
+        tier: "rule",
+        repoPath: tmpRepo,
+      },
+    });
+    assert.equal(cand1.status, 200, cand1.text);
+
+    const preview1 = await api(
+      `/api/candidates/${encodeURIComponent(cand1.json.candidate.id)}/preview`,
+      {
+        method: "POST",
+        body: {
+          targetTier: "rule",
+          ruleMode: "agents_md_block",
+          slug: "phase2-managed-rule",
+          repoPath: tmpRepo,
+        },
+      },
+    );
+    assert.equal(preview1.status, 200, preview1.text);
+    assert.equal(preview1.json.managedEntryHash, null);
+
+    const apply1 = await api(
+      `/api/candidates/${encodeURIComponent(cand1.json.candidate.id)}/apply`,
+      {
+        method: "POST",
+        body: {
+          targetTier: "rule",
+          ruleMode: "agents_md_block",
+          slug: "phase2-managed-rule",
+          expectedBaseHash: preview1.json.baseContentHash,
+          expectedManagedEntryHash: preview1.json.managedEntryHash,
+          repoPath: tmpRepo,
+        },
+      },
+    );
+    assert.equal(apply1.status, 200, apply1.text);
+    const ruleLessonId = apply1.json.lesson.id;
+    assert.equal(apply1.json.lesson.version, 1);
+
+    // 2. Verify pending candidate lists similar existing lessons.
+    const candSimilar = await api("/api/lessons", {
+      method: "POST",
+      body: {
+        title: "Phase 2 Managed Rule Updated",
+        problem: "Deployment build misses typecheck step again",
+        solution: "Always run npm run typecheck and npm test",
+        errorSignature: "ERR_DEPLOY_TYPECHECK",
+        tier: "rule",
+        repoPath: tmpRepo,
+      },
+    });
+    assert.equal(candSimilar.status, 200, candSimilar.text);
+    const listPending = await api(`/api/candidates?repoId=${repoId}&status=pending`);
+    assert.equal(listPending.status, 200, listPending.text);
+    const enriched = listPending.json.candidates.find(
+      (c) => c.id === candSimilar.json.candidate.id,
+    );
+    assert.ok(enriched);
+    assert.ok(Array.isArray(enriched.similarLessons));
+    assert.ok(enriched.similarLessons.some((m) => m.id === ruleLessonId));
+
+    // 3. Conflict 409 when rule_file changes externally between preview and apply.
+    const ruleFilePreview = await api(
+      `/api/candidates/${encodeURIComponent(candSimilar.json.candidate.id)}/preview`,
+      {
+        method: "POST",
+        body: {
+          targetTier: "rule",
+          ruleMode: "rule_file",
+          slug: "phase2-conflict-file",
+          repoPath: tmpRepo,
+        },
+      },
+    );
+    assert.equal(ruleFilePreview.status, 200);
+    assert.equal(ruleFilePreview.json.baseContentHash, null);
+    const conflictPath = join(tmpRepo, ".agents", "rules", "auto-skill-phase2-conflict-file.md");
+    mkdirSync(dirname(conflictPath), { recursive: true });
+    writeFileSync(conflictPath, "# Created externally\n", "utf8");
+
+    const conflictResp = await api(
+      `/api/candidates/${encodeURIComponent(candSimilar.json.candidate.id)}/apply`,
+      {
+        method: "POST",
+        body: {
+          targetTier: "rule",
+          ruleMode: "rule_file",
+          slug: "phase2-conflict-file",
+          expectedBaseHash: ruleFilePreview.json.baseContentHash,
+          repoPath: tmpRepo,
+        },
+      },
+    );
+    assert.equal(conflictResp.status, 409, conflictResp.text);
+    assert.equal(conflictResp.json.error, "promotion_conflict");
+    assert.ok(conflictResp.json.latestPreview);
+
+    // 4. Demote AGENTS.md rule -> skill with cleanup preview + apply + history chain.
+    const demotePrev = await api(`/api/lessons/${encodeURIComponent(ruleLessonId)}/demote-preview`, {
+      method: "POST",
+      body: { targetTier: "skill", removeSourceEntry: true },
+    });
+    assert.equal(demotePrev.status, 200, demotePrev.text);
+    assert.equal(demotePrev.json.sourceCleanupRelativePath, "AGENTS.md");
+
+    const demoteApplied = await api(`/api/lessons/${encodeURIComponent(ruleLessonId)}/demote`, {
+      method: "POST",
+      body: { targetTier: "skill", removeSourceEntry: true },
+    });
+    assert.equal(demoteApplied.status, 200, demoteApplied.text);
+    assert.equal(demoteApplied.json.newLesson.tier, "skill");
+    assert.equal(demoteApplied.json.newLesson.version, 2);
+
+    const historyResp = await api(
+      `/api/lessons/${encodeURIComponent(demoteApplied.json.newLesson.id)}/history`,
+    );
+    assert.equal(historyResp.status, 200, historyResp.text);
+    assert.equal(historyResp.json.history.length, 2);
+    assert.equal(historyResp.json.history[0].status, "superseded");
+    assert.equal(historyResp.json.history[1].status, "active");
+
+    // 5. Export sanitized pack & preview/apply import into a fresh repo path without disk writes.
+    const exported = await api(`/api/packs/export?repoId=${repoId}&includeGlobal=false`);
+    assert.equal(exported.status, 200, exported.text);
+    assert.equal(exported.json.ok, true);
+    assert.ok(exported.json.pack.count >= 1);
+
+    const importTargetRepo = join(dirname(tmpRepo), "phase2-import-target");
+    mkdirSync(importTargetRepo, { recursive: true });
+    const importPreview = await api("/api/packs/import-preview", {
+      method: "POST",
+      body: { pack: exported.json.pack, repoPath: importTargetRepo },
+    });
+    assert.equal(importPreview.status, 200, importPreview.text);
+    assert.equal(importPreview.json.writtenToDisk, false);
+    assert.ok(importPreview.json.total >= 1);
+
+    const importApply = await api("/api/packs/import", {
+      method: "POST",
+      body: { pack: exported.json.pack, repoPath: importTargetRepo },
+    });
+    assert.equal(importApply.status, 200, importApply.text);
+    assert.equal(importApply.json.writtenToDisk, false);
+    assert.equal(existsSync(join(importTargetRepo, ".agents")), false);
   });
 });
 
@@ -1103,6 +1263,11 @@ describe("sidecar UI static security scan", () => {
     assert.ok(contents.js.includes("spoolStatus"));
     assert.ok(contents.js.includes("recentToolEvents"));
     assert.ok(contents.js.includes("hasDirtyLessonEditDraft"));
+    assert.ok(contents.js.includes("/api/packs/export"));
+    assert.ok(contents.js.includes("/api/packs/import-preview"));
+    assert.ok(contents.js.includes("/demote-preview"));
+    assert.ok(contents.js.includes("/history"));
+    assert.ok(contents.js.includes("similarLessons"));
 
     assert.ok(contents.css.includes(":root.dark"));
     assert.ok(contents.css.includes('body[data-agy-theme="dark"]'));

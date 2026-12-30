@@ -45,11 +45,19 @@ import { drainSpool, getSpoolStatus, type DrainSpoolResult } from "../sniffer/pr
 import { openAutoSkillDb } from "../storage/db.js";
 import { AutoSkillRepository } from "../storage/repository.js";
 import {
+  applyLessonPackImport,
+  exportLessonPack,
+  previewLessonPackImport,
+} from "../transfer/pack.js";
+import {
+  PromotionConflictError,
+  applyDemotion,
   applyPromotion,
   applyRollback,
   buildRuleDocument,
   buildSkillDocument,
   isAuditLogRollbackable,
+  previewDemotion,
   previewPromotion,
   previewRollback,
   type PromotionRequest,
@@ -125,6 +133,7 @@ class HttpError extends Error {
   constructor(
     readonly status: number,
     readonly code: string,
+    readonly payload?: JsonObject,
   ) {
     super(code);
   }
@@ -616,6 +625,7 @@ export async function startSidecarServer(
     }
 
     const observability = buildObservabilityData(activeRepo, repos);
+    const analytics = repo.getAnalytics(activeRepo?.repoId);
 
     return {
       pluginId: PLUGIN_ID,
@@ -625,6 +635,7 @@ export async function startSidecarServer(
       activeRepo,
       stats: repo.getStats(activeRepo?.repoId),
       globalStats: repo.getStats(),
+      analytics,
       budget,
       budgetError,
       powertoolsMeta: readPowertoolsProvidersMeta(home),
@@ -647,17 +658,49 @@ export async function startSidecarServer(
       eventsLimit,
       auditLimit,
     });
+    const analytics = repo.getAnalytics(activeRepo?.repoId);
     return {
       revision: getRevisionInfo().revision,
       activeRepo,
       stats: repo.getStats(activeRepo?.repoId),
       globalStats: repo.getStats(),
+      analytics,
       spoolLastDrain,
       spoolStatus: observability.spoolStatus,
       lastCapturedEventAt: observability.lastCapturedEventAt,
       recentToolEvents: observability.recentToolEvents,
       recentAuditLogs: observability.recentAuditLogs,
     };
+  }
+
+  function enrichCandidate(candidate: CandidateRecord): JsonObject {
+    if (candidate.status !== "pending") {
+      return { ...candidate, similarLessons: [] };
+    }
+    const similar = repo
+      .findSimilarLessons(
+        {
+          title: candidate.title,
+          problem: candidate.problemSummary,
+          solution: candidate.resolutionSummary,
+          errorSignature: candidate.errorSignature,
+          tags: Array.isArray(candidate.evidence.tags)
+            ? candidate.evidence.tags.filter((entry): entry is string => typeof entry === "string")
+            : undefined,
+        },
+        { repoId: candidate.repoId, includeGlobal: true, minSimilarity: 0.35, limit: 2 },
+      )
+      .map((match) => ({
+        id: match.lesson.id,
+        slug: match.lesson.slug,
+        tier: match.lesson.tier,
+        title: match.lesson.title,
+        version: match.lesson.version,
+        targetPath: match.lesson.targetPath,
+        similarity: match.similarity,
+        reason: match.reason,
+      }));
+    return { ...candidate, similarLessons: similar };
   }
 
   function buildPromotionRequest(candidate: CandidateRecord, body: JsonObject): PromotionRequest {
@@ -684,6 +727,23 @@ export async function startSidecarServer(
       tags = body.tags.filter((entry): entry is string => typeof entry === "string");
     }
 
+    const supersedesLessonId = bodyNonEmptyString(body, "supersedesLessonId");
+    const hasExpectedBaseHash = Object.prototype.hasOwnProperty.call(body, "expectedBaseHash");
+    const expectedBaseHash = hasExpectedBaseHash
+      ? typeof body.expectedBaseHash === "string"
+        ? body.expectedBaseHash
+        : null
+      : undefined;
+    const hasExpectedManagedHash = Object.prototype.hasOwnProperty.call(
+      body,
+      "expectedManagedEntryHash",
+    );
+    const expectedManagedEntryHash = hasExpectedManagedHash
+      ? typeof body.expectedManagedEntryHash === "string"
+        ? body.expectedManagedEntryHash
+        : null
+      : undefined;
+
     return {
       repoRoot,
       dataDir,
@@ -697,6 +757,9 @@ export async function startSidecarServer(
       markdownContent,
       tags,
       candidateId: candidate.id,
+      supersedesLessonId,
+      expectedBaseHash,
+      expectedManagedEntryHash,
       home,
     };
   }
@@ -759,6 +822,16 @@ export async function startSidecarServer(
     try {
       result = applyPromotion(request, repo);
     } catch (error) {
+      if (error instanceof PromotionConflictError) {
+        throw new HttpError(409, "promotion_conflict", {
+          error: "promotion_conflict",
+          message: error.message,
+          targetRelativePath: error.targetRelativePath,
+          expectedBaseHash: error.expectedBaseHash,
+          currentBaseHash: error.currentBaseHash,
+          latestPreview: error.latestPreview,
+        });
+      }
       throw new HttpError(400, errorMessage(error));
     }
     mutationSeq += 1;
@@ -774,6 +847,8 @@ export async function startSidecarServer(
       targetRelativePath: result.targetRelativePath,
       backupPath: result.backupPath,
       unifiedDiff: result.unifiedDiff,
+      supersededLessonIds: result.supersededLessonIds,
+      mergedWithExternalChanges: result.mergedWithExternalChanges,
       budget,
     };
   }
@@ -1157,6 +1232,91 @@ export async function startSidecarServer(
     return { auditLogs: logs, count: logs.length };
   }
 
+  function handleLessonHistory(id: string): JsonObject {
+    const lesson = repo.getLesson(id);
+    if (!lesson) throw new HttpError(404, "lesson_not_found");
+    const history = repo.getLessonHistory(id);
+    return { ok: true, lessonId: id, history, count: history.length };
+  }
+
+  function handleLessonDemote(
+    id: string,
+    action: "preview" | "apply",
+    body: JsonObject,
+  ): JsonObject {
+    const lesson = repo.getLesson(id);
+    if (!lesson) throw new HttpError(404, "lesson_not_found");
+    const targetTierRaw = optionalString(body.targetTier)?.toLowerCase();
+    if (targetTierRaw !== "skill" && targetTierRaw !== "memory") {
+      throw new HttpError(400, "invalid_demote_target_tier");
+    }
+    const slug = bodyNonEmptyString(body, "slug");
+    const removeSourceEntry = body.removeSourceEntry === true;
+    const req = {
+      lessonId: id,
+      dataDir,
+      targetTier: targetTierRaw as "skill" | "memory",
+      slug,
+      removeSourceEntry,
+      home,
+    };
+    if (action === "preview") {
+      try {
+        return { ok: true, ...previewDemotion(req, repo) };
+      } catch (error) {
+        throw new HttpError(400, errorMessage(error));
+      }
+    }
+    let result: ReturnType<typeof applyDemotion>;
+    try {
+      result = applyDemotion(req, repo);
+    } catch (error) {
+      throw new HttpError(400, errorMessage(error));
+    }
+    mutationSeq += 1;
+    let budget: RepoRulesBudgetReport | null = null;
+    const repoRecord = repo.getRepo(lesson.repoId);
+    if (repoRecord) {
+      try {
+        budget = scanRepoRulesBudget(repoRecord.rootPath, { home });
+      } catch {
+        budget = null;
+      }
+    }
+    return { ...result, budget };
+  }
+
+  function handleExportPack(url: URL): JsonObject {
+    const repoId = optionalQuery(url, "repoId");
+    const tier = parseLessonTierParam(optionalQuery(url, "tier"));
+    const includeGlobalRaw = optionalQuery(url, "includeGlobal");
+    const includeGlobal = includeGlobalRaw !== "false" && includeGlobalRaw !== "0";
+    const limit = parseLimit(url.searchParams.get("limit"));
+    const pack = exportLessonPack(repo, { repoId, tier, includeGlobal, limit });
+    return { ok: true, pack };
+  }
+
+  function handleImportPack(action: "preview" | "apply", body: JsonObject): JsonObject {
+    const rawPack = body.pack !== undefined ? body.pack : body;
+    const repoId = bodyNonEmptyString(body, "repoId");
+    const repoPath = bodyNonEmptyString(body, "repoPath");
+    if (action === "preview") {
+      try {
+        return { ...previewLessonPackImport(rawPack, repo, { repoId, repoPath }) };
+      } catch (error) {
+        throw new HttpError(400, errorMessage(error));
+      }
+    }
+    let result: ReturnType<typeof applyLessonPackImport>;
+    try {
+      result = applyLessonPackImport(rawPack, repo, { repoId, repoPath });
+    } catch (error) {
+      throw new HttpError(400, errorMessage(error));
+    }
+    mutationSeq += 1;
+    return { ...result };
+  }
+
   function handleRollbackAction(id: number, action: "preview" | "apply"): JsonObject {
     const existing = repo.getAuditLog(id);
     if (!existing) throw new HttpError(404, "audit_not_found");
@@ -1246,11 +1406,13 @@ export async function startSidecarServer(
           throw new HttpError(400, "invalid_status");
         }
       }
-      const candidates = repo.listCandidates({
-        repoId,
-        status,
-        limit: parseLimit(url.searchParams.get("limit")),
-      });
+      const candidates = repo
+        .listCandidates({
+          repoId,
+          status,
+          limit: parseLimit(url.searchParams.get("limit")),
+        })
+        .map(enrichCandidate);
       sendJson(res, 200, { candidates, count: candidates.length });
       return;
     }
@@ -1297,21 +1459,43 @@ export async function startSidecarServer(
       throw new HttpError(405, "method_not_allowed");
     }
 
-    const lessonActionMatch = /^\/api\/lessons\/([^/]+)\/(archive|restore|update|delete)$/.exec(
-      pathname,
-    );
+    const lessonActionMatch =
+      /^\/api\/lessons\/([^/]+)\/(archive|restore|update|delete|history|demote-preview|demote)$/.exec(
+        pathname,
+      );
     if (lessonActionMatch) {
-      if (method !== "POST") throw new HttpError(405, "method_not_allowed");
       let id: string;
       try {
         id = decodeURIComponent(lessonActionMatch[1] ?? "");
       } catch {
         throw new HttpError(400, "invalid_lesson_id");
       }
-      const action = lessonActionMatch[2] as "archive" | "restore" | "update" | "delete";
+      const action = lessonActionMatch[2] as
+        | "archive"
+        | "restore"
+        | "update"
+        | "delete"
+        | "history"
+        | "demote-preview"
+        | "demote";
+      if (action === "history") {
+        if (method !== "GET") throw new HttpError(405, "method_not_allowed");
+        sendJson(res, 200, handleLessonHistory(id));
+        return;
+      }
+      if (method !== "POST") throw new HttpError(405, "method_not_allowed");
       if (action === "update") {
         const body = await readJsonBody(req);
         sendJson(res, 200, handleUpdateLesson(id, body));
+        return;
+      }
+      if (action === "demote-preview" || action === "demote") {
+        const body = await readJsonBody(req);
+        sendJson(
+          res,
+          200,
+          handleLessonDemote(id, action === "demote-preview" ? "preview" : "apply", body),
+        );
         return;
       }
       req.resume();
@@ -1324,6 +1508,23 @@ export async function startSidecarServer(
         return;
       }
       sendJson(res, 200, handleDeleteLesson(id));
+      return;
+    }
+
+    if (pathname === "/api/packs/export") {
+      if (method !== "GET") throw new HttpError(405, "method_not_allowed");
+      sendJson(res, 200, handleExportPack(url));
+      return;
+    }
+
+    if (pathname === "/api/packs/import-preview" || pathname === "/api/packs/import") {
+      if (method !== "POST") throw new HttpError(405, "method_not_allowed");
+      const body = await readJsonBody(req);
+      sendJson(
+        res,
+        200,
+        handleImportPack(pathname.endsWith("import-preview") ? "preview" : "apply", body),
+      );
       return;
     }
 
@@ -1403,7 +1604,7 @@ export async function startSidecarServer(
     void dispatchRequest(req, res).catch((error: unknown) => {
       applySecurityHeaders(res);
       if (error instanceof HttpError) {
-        sendJson(res, error.status, { error: error.code });
+        sendJson(res, error.status, error.payload ?? { error: error.code });
       } else {
         sendJson(res, 500, { error: "internal_error" });
       }

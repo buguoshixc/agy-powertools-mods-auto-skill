@@ -1,6 +1,6 @@
 {
   "name": "agy-powertools-mods-auto-skill",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "private": true,
   "type": "module",
   "description": "Zero-config lesson distillation and progressive Skill growth companion plugin for Antigravity 2.0 & Agy Powertools.",

@@ -9,7 +9,7 @@ import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { describe, test } from "node:test";
 import { fileURLToPath } from "node:url";
 
-import { isForbiddenTargetPath } from "../dist/index.js";
+import { PLUGIN_VERSION, isForbiddenTargetPath } from "../dist/index.js";
 
 const testDir = dirname(fileURLToPath(import.meta.url));
 const projectRoot = resolve(testDir, "..");
@@ -75,6 +75,9 @@ describe("manifest: plugin.json", () => {
     );
     assert.match(data.name, /^agy-powertools-mods-[a-z0-9][a-z0-9-]{0,47}$/);
     assert.equal(data.name, PLUGIN_ID);
+    const pkgData = readJsonAt("package.json").data;
+    assert.equal(data.version, pkgData.version, "plugin.json version must match package.json");
+    assert.equal(data.version, PLUGIN_VERSION, "plugin.json version must match PLUGIN_VERSION");
 
     for (const key of Object.keys(data)) {
       assert.ok(ALLOWED_PLUGIN_FIELDS.has(key), `unexpected top-level field in plugin.json: ${key}`);

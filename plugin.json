@@ -1,7 +1,7 @@
 {
   "name": "agy-powertools-mods-auto-skill",
   "displayName": "Auto-Skill (Powertools Mod)",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "author": "buguoshixc",
   "description": "Zero-config pitfall capture, tiered Rule/Skill distillation, and local FTS5 lesson memory for Antigravity 2.0.",
   "logo": "assets/logo.svg",

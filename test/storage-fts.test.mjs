@@ -30,6 +30,8 @@ import {
   TOOL_EVENT_RETENTION_DAYS,
   applyMigrations,
   computeRepoId,
+  computeTextSimilarity,
+  extractCjkBigrams,
   fileUriToPath,
   isForbiddenTargetPath,
   isPathWithinRoot,
@@ -45,6 +47,7 @@ import {
   resolvePowertoolsProvidersPath,
   resolveSpoolPath,
   slugify,
+  tokenizeMixedQuery,
 } from "../dist/index.js";
 
 const tempRoot = mkdtempSync(join(tmpdir(), "agy-auto-skill-test-"));
@@ -69,7 +72,7 @@ function openTestDb(t) {
 describe("shared/constants", () => {
   test("exports the documented plugin constants", () => {
     assert.equal(PLUGIN_ID, "agy-powertools-mods-auto-skill");
-    assert.equal(PLUGIN_VERSION, "0.1.0");
+    assert.equal(PLUGIN_VERSION, "0.2.0");
     assert.equal(RULE_FILE_MAX_BYTES, 24_000);
     assert.equal(RULES_AGGREGATE_TOKEN_BUDGET, 20_000);
     assert.equal(RULE_BUDGET_WARN_RATIO, 0.8);
@@ -599,11 +602,13 @@ describe("storage/db", () => {
     assert.equal(Number(busyTimeoutRow.timeout), 3000);
 
     assert.equal(MIGRATIONS[0].version, 1);
+    const expectedVersions = MIGRATIONS.map((m) => m.version);
+    assert.deepEqual(expectedVersions, [1, 2]);
     const versions = first.db
       .prepare("SELECT version FROM schema_migrations ORDER BY version")
       .all()
       .map((row) => Number(row.version));
-    assert.deepEqual(versions, [1]);
+    assert.deepEqual(versions, expectedVersions);
 
     const objectNames = first.db
       .prepare("SELECT name FROM sqlite_master WHERE type IN ('table', 'trigger', 'index')")
@@ -623,6 +628,8 @@ describe("storage/db", () => {
       "lessons_au",
       "idx_candidates_repo_status",
       "idx_lessons_repo_tier_status",
+      "idx_lessons_repo_slug_status",
+      "idx_lessons_superseded_by",
       "idx_tool_events_conversation_step",
       "idx_tool_events_created_at",
     ]) {
@@ -637,7 +644,7 @@ describe("storage/db", () => {
       .prepare("SELECT version FROM schema_migrations ORDER BY version")
       .all()
       .map((row) => Number(row.version));
-    assert.deepEqual(versionsAfterReopen, [1]);
+    assert.deepEqual(versionsAfterReopen, expectedVersions);
     assert.deepEqual(applyMigrations(second.db), []);
   });
 
@@ -656,7 +663,7 @@ describe("storage/db", () => {
       .prepare("SELECT version FROM schema_migrations ORDER BY version")
       .all()
       .map((row) => Number(row.version));
-    assert.deepEqual(versions, [1]);
+    assert.deepEqual(versions, [1, 2]);
     const partial = db
       .prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'migration_partial'")
       .get();
@@ -1218,5 +1225,155 @@ describe("storage/repository", () => {
 
     assert.equal(repo.pruneToolEvents(0, "2026-01-20T00:00:00.000Z"), 2);
     assert.equal(repo.listToolEvents().length, 0);
+  });
+
+  test("mixed CJK/Latin tokenization, bigram fallback, similarity matching, lineage, and analytics", (t) => {
+    assert.deepEqual(tokenizeMixedQuery("Windows卸载目录占用"), ["Windows", "卸载目录占用"]);
+    assert.deepEqual(tokenizeMixedQuery("PostgreSQL数据库连接池"), ["PostgreSQL", "数据库连接池"]);
+    assert.deepEqual(extractCjkBigrams("卸载目录占用"), ["卸载", "载目", "目录", "录占", "占用"]);
+    assert.ok(
+      computeTextSimilarity("Windows 卸载时目录被进程占用", "Windows卸载目录占用排查") > 0.35,
+    );
+    assert.ok(
+      computeTextSimilarity("Docker build cache permission", "Kubernetes ingress timeout") < 0.15,
+    );
+
+    const { repo } = openTestDb(t);
+    const repoA = repo.upsertRepo({ rootPath: join(tempRoot, "phase2-repo") });
+
+    const winLesson = repo.insertLesson({
+      repoId: repoA.repoId,
+      tier: "memory",
+      slug: "windows-uninstall-lock",
+      title: "Windows 卸载时目录被进程占用 EBUSY",
+      problem: "卸载插件目录时因 Sidecar 正在运行导致 EBUSY 删除失败",
+      errorSignature: "EBUSY resource busy or locked",
+      solution: "先在 Plugins 中禁用插件释放文件句柄，再重新执行卸载",
+      tags: ["windows", "uninstall", "ebusy"],
+    });
+
+    // Mixed script + non-contiguous CJK phrasing should recall via bigram fallback + FTS.
+    const mixedHits = repo.searchLessons("Windows卸载目录占用", {
+      repoId: repoA.repoId,
+      includeGlobal: false,
+    });
+    assert.equal(mixedHits.length, 1);
+    assert.equal(mixedHits[0].id, winLesson.id);
+    assert.equal(mixedHits[0].matchType, "fts+like");
+
+    // Pure CJK paraphrased query (non-contiguous substring) recalls via CJK bigrams.
+    const bigramHits = repo.searchLessons("卸载目录句柄占用", {
+      repoId: repoA.repoId,
+      includeGlobal: false,
+      recordHits: false,
+    });
+    assert.equal(bigramHits.length, 1);
+    assert.equal(bigramHits[0].id, winLesson.id);
+    assert.equal(bigramHits[0].matchType, "like");
+
+    // Similarity detection catches matching error signatures and similar CJK/English phrasing.
+    const simBySig = repo.findSimilarLessons(
+      {
+        title: "完全不同的标题",
+        problem: "删除目录报错",
+        errorSignature: "EBUSY resource busy or locked",
+      },
+      { repoId: repoA.repoId, includeGlobal: false },
+    );
+    assert.equal(simBySig.length, 1);
+    assert.equal(simBySig[0].lesson.id, winLesson.id);
+    assert.equal(simBySig[0].reason, "error_signature");
+    assert.ok(simBySig[0].similarity >= 0.85);
+
+    const simByText = repo.findSimilarLessons(
+      {
+        title: "Windows 卸载目录被占用",
+        problem: "Sidecar 进程占用目录导致删除失败",
+      },
+      { repoId: repoA.repoId, includeGlobal: false },
+    );
+    assert.equal(simByText.length, 1);
+    assert.equal(simByText[0].lesson.id, winLesson.id);
+    assert.equal(simByText[0].reason, "similar_text");
+    assert.ok(simByText[0].similarity >= 0.28);
+
+    // Lineage & supersession chain.
+    const v1 = repo.insertLesson({
+      repoId: repoA.repoId,
+      tier: "rule",
+      slug: "use-pnpm",
+      title: "Use pnpm v1",
+      problem: "npm lockfile conflict",
+      solution: "Always use pnpm",
+      version: 1,
+    });
+    const v2 = repo.insertLesson({
+      repoId: repoA.repoId,
+      tier: "rule",
+      slug: "use-pnpm",
+      title: "Use pnpm v2",
+      problem: "npm lockfile conflict",
+      solution: "Always use pnpm --frozen-lockfile",
+      version: 2,
+    });
+    const supersededV1 = repo.supersedeLesson(v1.id, v2.id);
+    assert.equal(supersededV1.status, "superseded");
+    assert.equal(supersededV1.supersededBy, v2.id);
+    const historyFromV2 = repo.getLessonHistory(v2.id);
+    assert.deepEqual(
+      historyFromV2.map((item) => [item.id, item.version, item.status]),
+      [
+        [v1.id, 1, "superseded"],
+        [v2.id, 2, "active"],
+      ],
+    );
+    assert.deepEqual(
+      repo.getLessonHistory(v1.id).map((item) => item.id),
+      [v1.id, v2.id],
+    );
+
+    // Analytics summary.
+    repo.upsertCandidate({
+      repoId: repoA.repoId,
+      conversationId: "conv-a",
+      signalType: "error_fix_loop",
+      recommendedTier: "rule",
+      confidence: 0.85,
+      fingerprint: "fp-a1",
+      title: "Approved cand",
+      problemSummary: "P",
+      resolutionSummary: "R",
+      draftMarkdown: "D",
+    });
+    const c1 = repo.findCandidateByFingerprint(repoA.repoId, "fp-a1");
+    repo.updateCandidateStatus(c1.id, "approved_rule");
+    repo.upsertCandidate({
+      repoId: repoA.repoId,
+      conversationId: "conv-a",
+      signalType: "user_correction",
+      recommendedTier: "memory",
+      confidence: 0.7,
+      fingerprint: "fp-a2",
+      title: "Dismissed cand",
+      problemSummary: "P",
+      resolutionSummary: "R",
+      draftMarkdown: "D",
+    });
+    const c2 = repo.findCandidateByFingerprint(repoA.repoId, "fp-a2");
+    repo.updateCandidateStatus(c2.id, "dismissed");
+
+    const futureRef = new Date(Date.now() + 30 * 86_400_000);
+    const analytics = repo.getAnalytics(repoA.repoId, {
+      staleDays: 14,
+      referenceTime: futureRef,
+    });
+    assert.equal(analytics.tierCounts.memory, 1);
+    assert.equal(analytics.tierCounts.rule, 1);
+    assert.equal(analytics.tierCounts.skill, 0);
+    assert.equal(analytics.acceptanceRate, 0.5);
+    assert.equal(analytics.totalHits, 1);
+    assert.equal(analytics.topHitLessons[0].id, winLesson.id);
+    assert.equal(analytics.staleRuleLessons.length, 1);
+    assert.equal(analytics.staleRuleLessons[0].id, v2.id);
   });
 });

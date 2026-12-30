@@ -25,11 +25,15 @@ import {
   resolveBackupDir,
 } from "../dist/index.js";
 import {
+  PromotionConflictError,
+  applyDemotion,
   applyPromotion,
   applyRollback,
   isAuditLogRollbackable,
+  previewDemotion,
   previewPromotion,
   previewRollback,
+  removeAgentsMdManagedEntry,
 } from "../dist/writer/applier.js";
 import {
   estimateTokens,
@@ -1246,5 +1250,237 @@ describe("writer/applier: safe backup rollback", () => {
     }
 
     assert.equal(readFileSync(targetAbsolute, "utf8"), "# Current\n");
+  });
+});
+
+describe("writer/applier: supersession lineage, conflict-safe merge, and demotion", () => {
+  test("auto-supersedes prior active rule/skill with the same slug and tracks version chain", (t) => {
+    const env = setupPromotionEnv(t, "supersession");
+    const first = applyPromotion(
+      baseRequest(env, {
+        slug: "pnpm-lockfile",
+        title: "Use pnpm v1",
+        resolutionSummary: "Use pnpm install.",
+      }),
+      env.repository,
+    );
+    assert.equal(first.lesson.version, 1);
+    assert.deepEqual(first.supersededLessonIds, []);
+
+    const second = applyPromotion(
+      baseRequest(env, {
+        slug: "pnpm-lockfile",
+        title: "Use pnpm v2",
+        resolutionSummary: "Use pnpm install --frozen-lockfile.",
+      }),
+      env.repository,
+    );
+    assert.equal(second.lesson.version, 2);
+    assert.deepEqual(second.supersededLessonIds, [first.lesson.id]);
+    const oldReloaded = env.repository.getLesson(first.lesson.id);
+    assert.equal(oldReloaded.status, "superseded");
+    assert.equal(oldReloaded.supersededBy, second.lesson.id);
+
+    const history = env.repository.getLessonHistory(second.lesson.id);
+    assert.deepEqual(
+      history.map((item) => [item.id, item.version, item.status]),
+      [
+        [first.lesson.id, 1, "superseded"],
+        [second.lesson.id, 2, "active"],
+      ],
+    );
+  });
+
+  test("detects external file conflicts and safely merges non-conflicting AGENTS.md edits", (t) => {
+    const env = setupPromotionEnv(t, "conflict-safe");
+    const ruleReq = baseRequest(env, {
+      slug: "conflict-rule",
+      title: "Conflict Rule",
+      resolutionSummary: "Initial resolution.",
+    });
+    applyPromotion(ruleReq, env.repository);
+
+    const updateReq = baseRequest(env, {
+      slug: "conflict-rule",
+      title: "Conflict Rule v2",
+      resolutionSummary: "Updated resolution.",
+    });
+    const preview = previewPromotion(updateReq);
+    assert.ok(preview.baseContentHash);
+
+    const ruleAbs = join(env.repoDir, ".agents", "rules", "auto-skill-conflict-rule.md");
+    writeText(ruleAbs, "# Externally edited rule\n");
+
+    assert.throws(
+      () =>
+        applyPromotion(
+          { ...updateReq, expectedBaseHash: preview.baseContentHash },
+          env.repository,
+        ),
+      (error) => {
+        assert.ok(error instanceof PromotionConflictError);
+        assert.equal(error.code, "PROMOTION_CONFLICT");
+        assert.equal(error.targetRelativePath, ".agents/rules/auto-skill-conflict-rule.md");
+        assert.notEqual(error.currentBaseHash, error.expectedBaseHash);
+        assert.ok(error.latestPreview.unifiedDiff.includes("-# Externally edited rule"));
+        return true;
+      },
+    );
+
+    const agentsPath = join(env.repoDir, "AGENTS.md");
+    writeText(agentsPath, "# Team Guide\n\nOriginal intro.\n");
+    const blockReq = baseRequest(env, {
+      ruleMode: "agents_md_block",
+      slug: "safe-merge-rule",
+      title: "Safe Merge Rule",
+      resolutionSummary: "Keep managed block intact.",
+    });
+    const blockPreview = previewPromotion(blockReq);
+    assert.ok(blockPreview.baseContentHash);
+    assert.equal(blockPreview.managedEntryHash, null);
+
+    writeText(agentsPath, "# Team Guide\n\nUpdated intro by teammate.\n");
+    const merged = applyPromotion(
+      {
+        ...blockReq,
+        expectedBaseHash: blockPreview.baseContentHash,
+        expectedManagedEntryHash: blockPreview.managedEntryHash,
+      },
+      env.repository,
+    );
+    assert.equal(merged.ok, true);
+    assert.equal(merged.mergedWithExternalChanges, true);
+    const finalAgents = readFileSync(agentsPath, "utf8");
+    assert.ok(finalAgents.includes("Updated intro by teammate."));
+    assert.ok(finalAgents.includes("agy-auto-skill:entry:safe-merge-rule:start"));
+
+    const editAgainReq = baseRequest(env, {
+      ruleMode: "agents_md_block",
+      slug: "safe-merge-rule",
+      title: "Safe Merge Rule v2",
+      resolutionSummary: "My v2 change.",
+    });
+    const editAgainPreview = previewPromotion(editAgainReq);
+    assert.ok(editAgainPreview.managedEntryHash);
+
+    writeText(
+      agentsPath,
+      finalAgents.replace("Keep managed block intact.", "Teammate edited this exact rule."),
+    );
+    assert.throws(
+      () =>
+        applyPromotion(
+          {
+            ...editAgainReq,
+            expectedBaseHash: editAgainPreview.baseContentHash,
+            expectedManagedEntryHash: editAgainPreview.managedEntryHash,
+          },
+          env.repository,
+        ),
+      (error) => error instanceof PromotionConflictError,
+    );
+  });
+
+  test("demotes active rule to skill/memory and safely cleans up AGENTS.md managed entry", (t) => {
+    const env = setupPromotionEnv(t, "demotion");
+    const agentsPath = join(env.repoDir, "AGENTS.md");
+    writeText(agentsPath, "# Repo Rules\n\nKeep me.\n");
+
+    const promoted = applyPromotion(
+      baseRequest(env, {
+        ruleMode: "agents_md_block",
+        slug: "verbose-rule",
+        title: "Verbose Deployment Checklist",
+        problemSummary: "Deployment misses build steps.",
+        resolutionSummary: "Run typecheck, build, test, pack.",
+        tags: ["deploy", "release"],
+      }),
+      env.repository,
+    );
+    assert.ok(readFileSync(agentsPath, "utf8").includes("agy-auto-skill:entry:verbose-rule:start"));
+
+    const demotePreview = previewDemotion(
+      {
+        lessonId: promoted.lesson.id,
+        dataDir: env.dataDir,
+        targetTier: "skill",
+        removeSourceEntry: true,
+        home: env.homeDir,
+      },
+      env.repository,
+    );
+    assert.equal(demotePreview.targetTier, "skill");
+    assert.equal(
+      demotePreview.promotionPreview.targetRelativePath,
+      ".agents/skills/verbose-rule/SKILL.md",
+    );
+    assert.equal(demotePreview.sourceCleanupRelativePath, "AGENTS.md");
+    assert.ok(demotePreview.sourceCleanupDiff.includes("-<!-- agy-auto-skill:entry:verbose-rule:start -->"));
+    assert.equal(existsSync(join(env.repoDir, ".agents", "skills", "verbose-rule", "SKILL.md")), false);
+
+    const demoted = applyDemotion(
+      {
+        lessonId: promoted.lesson.id,
+        dataDir: env.dataDir,
+        targetTier: "skill",
+        removeSourceEntry: true,
+        home: env.homeDir,
+      },
+      env.repository,
+    );
+    assert.equal(demoted.ok, true);
+    assert.equal(demoted.sourceLesson.status, "superseded");
+    assert.equal(demoted.sourceLesson.supersededBy, demoted.newLesson.id);
+    assert.equal(demoted.newLesson.tier, "skill");
+    assert.equal(demoted.newLesson.version, 2);
+    assert.equal(existsSync(join(env.repoDir, ".agents", "skills", "verbose-rule", "SKILL.md")), true);
+    assert.ok(demoted.sourceCleanupBackupPath);
+    const cleanedAgents = readFileSync(agentsPath, "utf8");
+    assert.ok(cleanedAgents.includes("# Repo Rules"));
+    assert.ok(cleanedAgents.includes("Keep me."));
+    assert.equal(cleanedAgents.includes("agy-auto-skill:entry:verbose-rule:start"), false);
+    assert.equal(cleanedAgents.includes(MANAGED_SECTION_START), false);
+
+    const toMemory = applyDemotion(
+      {
+        lessonId: demoted.newLesson.id,
+        dataDir: env.dataDir,
+        targetTier: "memory",
+        home: env.homeDir,
+      },
+      env.repository,
+    );
+    assert.equal(toMemory.newLesson.tier, "memory");
+    assert.equal(toMemory.newLesson.version, 3);
+    assert.equal(toMemory.sourceLesson.status, "superseded");
+
+    const chain = env.repository.getLessonHistory(toMemory.newLesson.id);
+    assert.deepEqual(
+      chain.map((item) => [item.tier, item.version, item.status]),
+      [
+        ["rule", 1, "superseded"],
+        ["skill", 2, "superseded"],
+        ["memory", 3, "active"],
+      ],
+    );
+
+    assert.throws(
+      () =>
+        previewDemotion(
+          { lessonId: toMemory.newLesson.id, dataDir: env.dataDir, targetTier: "memory" },
+          env.repository,
+        ),
+      /cannot be demoted/i,
+    );
+
+    const multi =
+      `# Top\n\n${MANAGED_SECTION_START}\n` +
+      `<!-- agy-auto-skill:entry:keep-a:start -->\nA\n<!-- agy-auto-skill:entry:keep-a:end -->\n\n` +
+      `<!-- agy-auto-skill:entry:drop-b:start -->\nB\n<!-- agy-auto-skill:entry:drop-b:end -->\n` +
+      `${MANAGED_SECTION_END}\n`;
+    const removedOne = removeAgentsMdManagedEntry(multi, "drop-b");
+    assert.equal(removedOne.removed, true);
+    assert.ok(removedOne.nextContent.includes("agy-auto-skill:entry:keep-a:start"));
+    assert.equal(removedOne.nextContent.includes("drop-b"), false);
   });
 });

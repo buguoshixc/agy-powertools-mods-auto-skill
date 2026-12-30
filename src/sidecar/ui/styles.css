@@ -1013,6 +1013,152 @@ body[data-agy-theme="dark"] {
   overflow-wrap: anywhere;
 }
 
+/* Bulk selection, inline edit, confirmations, observability & audit rollback */
+.ptmod-auto-skill-bulk-bar {
+  display: flex;
+  flex-basis: 100%;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px 8px;
+  padding: 5px 8px;
+  background: var(--ptmod-auto-skill-sidebar);
+  border: 1px solid var(--ptmod-auto-skill-border);
+  border-radius: 6px;
+}
+
+.ptmod-auto-skill-checkbox-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  color: var(--ptmod-auto-skill-fg);
+  font-size: 11.5px;
+  font-weight: 500;
+  cursor: pointer;
+}
+
+.ptmod-auto-skill-checkbox {
+  width: 14px;
+  height: 14px;
+  margin: 0;
+  accent-color: var(--ptmod-auto-skill-primary);
+  cursor: pointer;
+  flex-shrink: 0;
+}
+
+.ptmod-auto-skill-card-title-wrap {
+  display: flex;
+  flex: 1 1 150px;
+  align-items: flex-start;
+  gap: 6px;
+  min-width: 0;
+}
+
+.ptmod-auto-skill-card-title-wrap .ptmod-auto-skill-checkbox {
+  margin-top: 2px;
+}
+
+.ptmod-auto-skill-inline-edit {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 8px;
+  background: var(--ptmod-auto-skill-sidebar);
+  border: 1px solid var(--ptmod-auto-skill-border);
+  border-radius: 6px;
+}
+
+.ptmod-auto-skill-confirm-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px 8px;
+  padding: 6px 8px;
+  background: var(--ptmod-auto-skill-sidebar);
+  border: 1px solid var(--ptmod-auto-skill-error);
+  border-left-width: 3px;
+  border-radius: 6px;
+  font-size: 11.5px;
+}
+
+.ptmod-auto-skill-confirm-text {
+  flex: 1 1 160px;
+  min-width: 0;
+  color: var(--ptmod-auto-skill-error);
+  font-weight: 500;
+  overflow-wrap: anywhere;
+}
+
+.ptmod-auto-skill-confirm-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 5px;
+}
+
+.ptmod-auto-skill-spool-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(100px, 1fr));
+  gap: 6px;
+}
+
+.ptmod-auto-skill-event-list,
+.ptmod-auto-skill-audit-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.ptmod-auto-skill-event-item,
+.ptmod-auto-skill-audit-item {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+  padding: 6px 8px;
+  background: var(--ptmod-auto-skill-bg);
+  border: 1px solid var(--ptmod-auto-skill-border);
+  border-radius: 6px;
+}
+
+.ptmod-auto-skill-event-head,
+.ptmod-auto-skill-audit-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 6px;
+  min-width: 0;
+}
+
+.ptmod-auto-skill-event-meta {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 2px 8px;
+  color: var(--ptmod-auto-skill-muted-fg);
+  font-size: 10.5px;
+  overflow-wrap: anywhere;
+}
+
+.ptmod-auto-skill-event-cmd {
+  display: block;
+  padding: 3px 5px;
+  background: var(--ptmod-auto-skill-secondary);
+  color: var(--ptmod-auto-skill-secondary-fg);
+  border-radius: 4px;
+  font-family: ui-monospace, "Cascadia Code", Consolas, "Courier New", monospace;
+  font-size: 11px;
+  overflow-wrap: anywhere;
+}
+
+.ptmod-auto-skill-audit-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 5px;
+  margin-top: 2px;
+}
+
 @media (max-width: 380px) {
   .ptmod-auto-skill-root {
     padding: 8px 8px 14px;

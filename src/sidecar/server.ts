@@ -31,6 +31,7 @@ import {
 import { readPowertoolsProvidersMeta } from "../shared/powertools-meta.js";
 import { redactSecrets } from "../shared/redact.js";
 import type {
+  AuditLogRecord,
   CandidateInput,
   CandidateRecord,
   CandidateStatus,
@@ -38,15 +39,19 @@ import type {
   LessonTier,
   RepoRecord,
   RuleTargetMode,
+  ToolEventRecord,
 } from "../shared/types.js";
-import { drainSpool, type DrainSpoolResult } from "../sniffer/processor.js";
+import { drainSpool, getSpoolStatus, type DrainSpoolResult } from "../sniffer/processor.js";
 import { openAutoSkillDb } from "../storage/db.js";
 import { AutoSkillRepository } from "../storage/repository.js";
 import {
   applyPromotion,
+  applyRollback,
   buildRuleDocument,
   buildSkillDocument,
+  isAuditLogRollbackable,
   previewPromotion,
+  previewRollback,
   type PromotionRequest,
 } from "../writer/applier.js";
 import {
@@ -75,6 +80,9 @@ type JsonObject = Record<string, unknown>;
 const LOOPBACK_HOST = "127.0.0.1";
 const MAX_JSON_BODY_BYTES = 256 * 1024;
 const MAX_PRELOAD_BYTES = 2 * 1024 * 1024;
+const MAX_BATCH_DISMISS_IDS = 100;
+const DEFAULT_RECENT_TOOL_EVENTS_LIMIT = 15;
+const DEFAULT_RECENT_AUDIT_LIMIT = 20;
 const SPOOL_DEBOUNCE_MS = 250;
 const SPOOL_SWEEP_INTERVAL_MS = 5_000;
 const STATIC_CSP =
@@ -502,9 +510,7 @@ export async function startSidecarServer(
     }
   }
 
-  function buildOverview(url: URL): JsonObject {
-    runDrainSafely();
-    const repos = repo.listRepos();
+  function resolveActiveRepo(url: URL, repos: RepoRecord[]): RepoRecord | null {
     const repoIdParam = optionalQuery(url, "repoId");
     const repoPathParam = optionalQuery(url, "repoPath");
     let activeRepo: RepoRecord | null = null;
@@ -519,6 +525,85 @@ export async function startSidecarServer(
       }
     }
     if (!activeRepo) activeRepo = repos[0] ?? null;
+    return activeRepo;
+  }
+
+  function formatAuditLogEntry(entry: AuditLogRecord): JsonObject {
+    return {
+      ...entry,
+      canRollback: isAuditLogRollbackable(entry, { dataDir, repo }),
+    };
+  }
+
+  function formatToolEventEntry(
+    entry: ToolEventRecord,
+    repoNames: Map<string, string>,
+  ): JsonObject {
+    return {
+      id: entry.id,
+      repoId: entry.repoId,
+      repoName: repoNames.get(entry.repoId) ?? entry.repoId,
+      conversationId: entry.conversationId,
+      stepIdx: entry.stepIdx,
+      toolName: entry.toolName,
+      commandSummary: redactSecrets(entry.commandSummary),
+      isError: entry.isError,
+      errorSnippet: entry.errorSnippet ? redactSecrets(entry.errorSnippet) : "",
+      createdAt: entry.createdAt,
+    };
+  }
+
+  function buildObservabilityData(
+    activeRepo: RepoRecord | null,
+    repos: RepoRecord[],
+    opts?: { eventsLimit?: number; auditLimit?: number },
+  ): {
+    recentToolEvents: JsonObject[];
+    recentAuditLogs: JsonObject[];
+    lastCapturedEventAt: string | null;
+    spoolStatus: JsonObject;
+  } {
+    const repoNames = new Map<string, string>();
+    for (const item of repos) {
+      repoNames.set(item.repoId, item.displayName || item.rootPath || item.repoId);
+    }
+    const eventsLimit = Math.max(
+      1,
+      Math.min(100, opts?.eventsLimit ?? DEFAULT_RECENT_TOOL_EVENTS_LIMIT),
+    );
+    const auditLimit = Math.max(
+      1,
+      Math.min(200, opts?.auditLimit ?? DEFAULT_RECENT_AUDIT_LIMIT),
+    );
+    const scopedEvents = repo.listToolEvents({
+      repoId: activeRepo?.repoId,
+      limit: eventsLimit,
+      order: "desc",
+    });
+    const latestGlobalEvent =
+      scopedEvents[0] ??
+      repo.listToolEvents({ limit: 1, order: "desc" })[0] ??
+      null;
+    const recentToolEvents = scopedEvents.map((item) => formatToolEventEntry(item, repoNames));
+    const recentAuditLogs = repo
+      .listAuditLogs({ repoId: activeRepo?.repoId, limit: auditLimit })
+      .map(formatAuditLogEntry);
+    const spool = getSpoolStatus(dataDir);
+    return {
+      recentToolEvents,
+      recentAuditLogs,
+      lastCapturedEventAt: latestGlobalEvent?.createdAt ?? null,
+      spoolStatus: {
+        ...spool,
+        lastDrainAt: spoolLastDrain,
+      },
+    };
+  }
+
+  function buildOverview(url: URL): JsonObject {
+    runDrainSafely();
+    const repos = repo.listRepos();
+    const activeRepo = resolveActiveRepo(url, repos);
 
     let budget: RepoRulesBudgetReport | null = null;
     let budgetError: string | null = null;
@@ -529,6 +614,8 @@ export async function startSidecarServer(
         budgetError = errorMessage(error);
       }
     }
+
+    const observability = buildObservabilityData(activeRepo, repos);
 
     return {
       pluginId: PLUGIN_ID,
@@ -542,7 +629,34 @@ export async function startSidecarServer(
       budgetError,
       powertoolsMeta: readPowertoolsProvidersMeta(home),
       spoolLastDrain,
+      spoolStatus: observability.spoolStatus,
+      lastCapturedEventAt: observability.lastCapturedEventAt,
+      recentToolEvents: observability.recentToolEvents,
+      recentAuditLogs: observability.recentAuditLogs,
       dataDir,
+    };
+  }
+
+  function buildDiagnostics(url: URL): JsonObject {
+    runDrainSafely();
+    const repos = repo.listRepos();
+    const activeRepo = resolveActiveRepo(url, repos);
+    const eventsLimit = parseLimit(url.searchParams.get("eventsLimit"));
+    const auditLimit = parseLimit(url.searchParams.get("auditLimit"));
+    const observability = buildObservabilityData(activeRepo, repos, {
+      eventsLimit,
+      auditLimit,
+    });
+    return {
+      revision: getRevisionInfo().revision,
+      activeRepo,
+      stats: repo.getStats(activeRepo?.repoId),
+      globalStats: repo.getStats(),
+      spoolLastDrain,
+      spoolStatus: observability.spoolStatus,
+      lastCapturedEventAt: observability.lastCapturedEventAt,
+      recentToolEvents: observability.recentToolEvents,
+      recentAuditLogs: observability.recentAuditLogs,
     };
   }
 
@@ -589,7 +703,7 @@ export async function startSidecarServer(
 
   function handleCandidateAction(
     id: string,
-    action: "preview" | "apply" | "dismiss",
+    action: "preview" | "apply" | "dismiss" | "restore",
     body: JsonObject | null,
   ): JsonObject {
     const candidate = repo.getCandidate(id);
@@ -605,6 +719,26 @@ export async function startSidecarServer(
           candidateId: id,
           title: candidate.title,
           signalType: candidate.signalType,
+        },
+      });
+      mutationSeq += 1;
+      return { ok: true, candidate: updated };
+    }
+
+    if (action === "restore") {
+      if (candidate.status !== "dismissed") {
+        throw new HttpError(400, "candidate_not_dismissed");
+      }
+      const updated = repo.updateCandidateStatus(id, "pending");
+      if (!updated) throw new HttpError(404, "candidate_not_found");
+      repo.insertAuditLog({
+        repoId: candidate.repoId,
+        action: "restore_candidate",
+        detail: {
+          candidateId: id,
+          title: candidate.title,
+          signalType: candidate.signalType,
+          previousStatus: candidate.status,
         },
       });
       mutationSeq += 1;
@@ -644,6 +778,72 @@ export async function startSidecarServer(
     };
   }
 
+  function handleBatchDismissCandidates(body: JsonObject): JsonObject {
+    if (!Array.isArray(body.ids)) {
+      throw new HttpError(400, "invalid_ids");
+    }
+    if (body.ids.length === 0 || body.ids.length > MAX_BATCH_DISMISS_IDS) {
+      throw new HttpError(400, "invalid_ids_length");
+    }
+    const uniqueIds: string[] = [];
+    const seen = new Set<string>();
+    for (const rawId of body.ids) {
+      if (typeof rawId !== "string") throw new HttpError(400, "invalid_ids");
+      const trimmed = rawId.trim();
+      if (!trimmed || trimmed.length > 128) throw new HttpError(400, "invalid_ids");
+      if (!seen.has(trimmed)) {
+        seen.add(trimmed);
+        uniqueIds.push(trimmed);
+      }
+    }
+
+    const dismissedIds: string[] = [];
+    const skippedIds: string[] = [];
+    const notFoundIds: string[] = [];
+    const byRepo = new Map<string, string[]>();
+
+    for (const id of uniqueIds) {
+      const candidate = repo.getCandidate(id);
+      if (!candidate) {
+        notFoundIds.push(id);
+        continue;
+      }
+      if (candidate.status !== "pending") {
+        skippedIds.push(id);
+        continue;
+      }
+      const updated = repo.updateCandidateStatus(id, "dismissed");
+      if (updated) {
+        dismissedIds.push(id);
+        const list = byRepo.get(candidate.repoId) ?? [];
+        list.push(id);
+        byRepo.set(candidate.repoId, list);
+      }
+    }
+
+    for (const [repoId, ids] of byRepo.entries()) {
+      repo.insertAuditLog({
+        repoId,
+        action: "batch_dismiss_candidates",
+        detail: {
+          candidateIds: ids,
+          count: ids.length,
+        },
+      });
+    }
+    if (dismissedIds.length > 0) {
+      mutationSeq += 1;
+    }
+
+    return {
+      ok: true,
+      dismissedCount: dismissedIds.length,
+      dismissedIds,
+      skippedIds,
+      notFoundIds,
+    };
+  }
+
   function handleListLessons(url: URL): JsonObject {
     const repoId = optionalQuery(url, "repoId");
     const tier = parseLessonTierParam(optionalQuery(url, "tier"));
@@ -665,7 +865,7 @@ export async function startSidecarServer(
       const results = repo.searchLessons(q, {
         repoId,
         tier,
-        status: status && status !== "all" ? status : undefined,
+        status,
         includeGlobal,
         limit,
         recordHits: false,
@@ -821,6 +1021,172 @@ export async function startSidecarServer(
     return { ok: true, lesson: updated };
   }
 
+  function handleRestoreLesson(id: string): JsonObject {
+    const lesson = repo.getLesson(id);
+    if (!lesson) throw new HttpError(404, "lesson_not_found");
+    if (lesson.status !== "archived") {
+      throw new HttpError(400, "lesson_not_archived");
+    }
+    const updated = repo.setLessonStatus(id, "active");
+    if (!updated) throw new HttpError(404, "lesson_not_found");
+    repo.insertAuditLog({
+      repoId: lesson.repoId,
+      action: "restore_lesson",
+      targetPath: lesson.targetPath,
+      detail: {
+        lessonId: id,
+        tier: lesson.tier,
+        title: lesson.title,
+        previousStatus: lesson.status,
+      },
+    });
+    mutationSeq += 1;
+    return { ok: true, lesson: updated };
+  }
+
+  function handleUpdateLesson(id: string, body: JsonObject): JsonObject {
+    const lesson = repo.getLesson(id);
+    if (!lesson) throw new HttpError(404, "lesson_not_found");
+
+    const patch: {
+      title?: string;
+      problem?: string;
+      solution?: string;
+      errorSignature?: string;
+      tags?: string[];
+    } = {};
+    const updatedFields: string[] = [];
+
+    if (body.title !== undefined) {
+      if (typeof body.title !== "string") throw new HttpError(400, "invalid_title");
+      const title = redactSecrets(body.title).trim();
+      if (!title) throw new HttpError(400, "title_required");
+      patch.title = title;
+      updatedFields.push("title");
+    }
+    if (body.problem !== undefined) {
+      if (typeof body.problem !== "string") throw new HttpError(400, "invalid_problem");
+      const problem = redactSecrets(body.problem).trim();
+      if (!problem) throw new HttpError(400, "problem_required");
+      patch.problem = problem;
+      updatedFields.push("problem");
+    }
+    if (body.solution !== undefined) {
+      if (typeof body.solution !== "string") throw new HttpError(400, "invalid_solution");
+      const solution = redactSecrets(body.solution).trim();
+      if (!solution) throw new HttpError(400, "solution_required");
+      patch.solution = solution;
+      updatedFields.push("solution");
+    }
+    if (body.errorSignature !== undefined) {
+      if (typeof body.errorSignature !== "string") {
+        throw new HttpError(400, "invalid_error_signature");
+      }
+      patch.errorSignature = redactSecrets(body.errorSignature).trim();
+      updatedFields.push("errorSignature");
+    }
+    if (body.tags !== undefined) {
+      if (!Array.isArray(body.tags) || !body.tags.every((entry) => typeof entry === "string")) {
+        throw new HttpError(400, "invalid_tags");
+      }
+      patch.tags = normalizeTagList(body.tags);
+      updatedFields.push("tags");
+    }
+
+    if (updatedFields.length === 0) {
+      throw new HttpError(400, "no_editable_fields");
+    }
+
+    const updated = repo.updateLesson(id, patch);
+    if (!updated) throw new HttpError(404, "lesson_not_found");
+    repo.insertAuditLog({
+      repoId: lesson.repoId,
+      action: "update_lesson",
+      targetPath: lesson.targetPath,
+      detail: {
+        lessonId: id,
+        tier: lesson.tier,
+        updatedFields,
+        writtenToDisk: false,
+      },
+    });
+    mutationSeq += 1;
+    return { ok: true, lesson: updated, writtenToDisk: false };
+  }
+
+  function handleDeleteLesson(id: string): JsonObject {
+    const lesson = repo.getLesson(id);
+    if (!lesson) throw new HttpError(404, "lesson_not_found");
+    const deleted = repo.deleteLesson(id);
+    if (!deleted) throw new HttpError(404, "lesson_not_found");
+    repo.insertAuditLog({
+      repoId: lesson.repoId,
+      action: "delete_lesson",
+      targetPath: lesson.targetPath,
+      detail: {
+        lessonId: id,
+        tier: lesson.tier,
+        title: lesson.title,
+        deletedRepoFile: false,
+      },
+    });
+    mutationSeq += 1;
+    return {
+      ok: true,
+      deleted: true,
+      lessonId: id,
+      deletedRepoFile: false,
+      targetPath: lesson.targetPath,
+      note: "Deleted SQLite lesson record only; repository files were not deleted.",
+    };
+  }
+
+  function parseAuditIdParam(raw: string): number {
+    if (!/^\d+$/.test(raw)) throw new HttpError(400, "invalid_audit_id");
+    const parsed = Number(raw);
+    if (!Number.isSafeInteger(parsed) || parsed <= 0) {
+      throw new HttpError(400, "invalid_audit_id");
+    }
+    return parsed;
+  }
+
+  function handleListAuditLogs(url: URL): JsonObject {
+    const repoId = optionalQuery(url, "repoId");
+    const limit = Math.min(200, parseLimit(url.searchParams.get("limit")) ?? DEFAULT_RECENT_AUDIT_LIMIT);
+    const logs = repo.listAuditLogs({ repoId, limit }).map(formatAuditLogEntry);
+    return { auditLogs: logs, count: logs.length };
+  }
+
+  function handleRollbackAction(id: number, action: "preview" | "apply"): JsonObject {
+    const existing = repo.getAuditLog(id);
+    if (!existing) throw new HttpError(404, "audit_not_found");
+    if (action === "preview") {
+      try {
+        const preview = previewRollback(id, { dataDir, repo });
+        return { ok: true, ...preview };
+      } catch (error) {
+        throw new HttpError(400, errorMessage(error));
+      }
+    }
+    let result: ReturnType<typeof applyRollback>;
+    try {
+      result = applyRollback(id, { dataDir, repo });
+    } catch (error) {
+      throw new HttpError(400, errorMessage(error));
+    }
+    mutationSeq += 1;
+    let budget: RepoRulesBudgetReport | null = null;
+    const repoRecord = repo.getRepo(result.repoId);
+    if (repoRecord) {
+      try {
+        budget = scanRepoRulesBudget(repoRecord.rootPath, { home });
+      } catch {
+        budget = null;
+      }
+    }
+    return { ...result, budget };
+  }
+
   async function routeApi(
     req: IncomingMessage,
     res: ServerResponse,
@@ -831,6 +1197,12 @@ export async function startSidecarServer(
     if (pathname === "/api/overview") {
       if (method !== "GET") throw new HttpError(405, "method_not_allowed");
       sendJson(res, 200, buildOverview(url));
+      return;
+    }
+
+    if (pathname === "/api/diagnostics") {
+      if (method !== "GET") throw new HttpError(405, "method_not_allowed");
+      sendJson(res, 200, buildDiagnostics(url));
       return;
     }
 
@@ -883,7 +1255,16 @@ export async function startSidecarServer(
       return;
     }
 
-    const candidateMatch = /^\/api\/candidates\/([^/]+)\/(preview|apply|dismiss)$/.exec(pathname);
+    if (pathname === "/api/candidates/batch-dismiss") {
+      if (method !== "POST") throw new HttpError(405, "method_not_allowed");
+      const body = await readJsonBody(req);
+      sendJson(res, 200, handleBatchDismissCandidates(body));
+      return;
+    }
+
+    const candidateMatch = /^\/api\/candidates\/([^/]+)\/(preview|apply|dismiss|restore)$/.exec(
+      pathname,
+    );
     if (candidateMatch) {
       let id: string;
       try {
@@ -891,9 +1272,9 @@ export async function startSidecarServer(
       } catch {
         throw new HttpError(400, "invalid_candidate_id");
       }
-      const action = candidateMatch[2] as "preview" | "apply" | "dismiss";
+      const action = candidateMatch[2] as "preview" | "apply" | "dismiss" | "restore";
       if (method !== "POST") throw new HttpError(405, "method_not_allowed");
-      if (action === "dismiss") {
+      if (action === "dismiss" || action === "restore") {
         req.resume();
         sendJson(res, 200, handleCandidateAction(id, action, null));
         return;
@@ -916,17 +1297,78 @@ export async function startSidecarServer(
       throw new HttpError(405, "method_not_allowed");
     }
 
-    const archiveMatch = /^\/api\/lessons\/([^/]+)\/archive$/.exec(pathname);
-    if (archiveMatch) {
+    const lessonActionMatch = /^\/api\/lessons\/([^/]+)\/(archive|restore|update|delete)$/.exec(
+      pathname,
+    );
+    if (lessonActionMatch) {
       if (method !== "POST") throw new HttpError(405, "method_not_allowed");
       let id: string;
       try {
-        id = decodeURIComponent(archiveMatch[1] ?? "");
+        id = decodeURIComponent(lessonActionMatch[1] ?? "");
       } catch {
         throw new HttpError(400, "invalid_lesson_id");
       }
+      const action = lessonActionMatch[2] as "archive" | "restore" | "update" | "delete";
+      if (action === "update") {
+        const body = await readJsonBody(req);
+        sendJson(res, 200, handleUpdateLesson(id, body));
+        return;
+      }
       req.resume();
-      sendJson(res, 200, handleArchiveLesson(id));
+      if (action === "archive") {
+        sendJson(res, 200, handleArchiveLesson(id));
+        return;
+      }
+      if (action === "restore") {
+        sendJson(res, 200, handleRestoreLesson(id));
+        return;
+      }
+      sendJson(res, 200, handleDeleteLesson(id));
+      return;
+    }
+
+    const lessonItemMatch = /^\/api\/lessons\/([^/]+)$/.exec(pathname);
+    if (lessonItemMatch) {
+      let id: string;
+      try {
+        id = decodeURIComponent(lessonItemMatch[1] ?? "");
+      } catch {
+        throw new HttpError(400, "invalid_lesson_id");
+      }
+      if (method === "PATCH") {
+        const body = await readJsonBody(req);
+        sendJson(res, 200, handleUpdateLesson(id, body));
+        return;
+      }
+      if (method === "DELETE") {
+        req.resume();
+        sendJson(res, 200, handleDeleteLesson(id));
+        return;
+      }
+      throw new HttpError(405, "method_not_allowed");
+    }
+
+    if (pathname === "/api/audit") {
+      if (method !== "GET") throw new HttpError(405, "method_not_allowed");
+      sendJson(res, 200, handleListAuditLogs(url));
+      return;
+    }
+
+    const auditRollbackMatch = /^\/api\/audit\/([^/]+)\/(rollback-preview|rollback)$/.exec(
+      pathname,
+    );
+    if (auditRollbackMatch) {
+      if (method !== "POST") throw new HttpError(405, "method_not_allowed");
+      let rawId: string;
+      try {
+        rawId = decodeURIComponent(auditRollbackMatch[1] ?? "");
+      } catch {
+        throw new HttpError(400, "invalid_audit_id");
+      }
+      const auditId = parseAuditIdParam(rawId);
+      const action = auditRollbackMatch[2] === "rollback-preview" ? "preview" : "apply";
+      req.resume();
+      sendJson(res, 200, handleRollbackAction(auditId, action));
       return;
     }
 

@@ -336,6 +336,34 @@ describe("shared/paths", () => {
     const maxSlug = slugify("a".repeat(100));
     assert.ok(maxSlug.length <= 49);
     assert.match(maxSlug, SKILL_SLUG_RE);
+
+    // P1: word-boundary truncation avoids chopping the last English word in half.
+    const mixedLong = slugify(
+      "User correction: 不要再用 npm run test-old 了，这个仓库以后必须使用 pnpm test --filter api 来跑单测。",
+    );
+    assert.equal(mixedLong, "user-correction-npm-run-test-old-pnpm-test");
+    assert.ok(mixedLong.length <= 48);
+    assert.match(mixedLong, SKILL_SLUG_RE);
+    assert.equal(mixedLong.endsWith("filte"), false);
+
+    // P1: mixed CJK + short English (< 6 chars) appends deterministic hash suffix to prevent collisions.
+    const zhNpmA = slugify("不要再用 npm 了");
+    const zhNpmB = slugify("修复 npm 缓存权限");
+    assert.match(zhNpmA, /^npm-[0-9a-f]{6}$/);
+    assert.match(zhNpmB, /^npm-[0-9a-f]{6}$/);
+    assert.notEqual(zhNpmA, zhNpmB);
+    assert.equal(slugify("不要再用 npm 了"), zhNpmA);
+
+    const zhApiA = slugify("修复 api 超时问题");
+    const zhApiB = slugify("禁止 api 直接裸调");
+    assert.match(zhApiA, /^api-[0-9a-f]{6}$/);
+    assert.match(zhApiB, /^api-[0-9a-f]{6}$/);
+    assert.notEqual(zhApiA, zhApiB);
+
+    // Pure-ASCII short slugs stay unchanged.
+    assert.equal(slugify("fix"), "fix");
+    assert.equal(slugify("npm"), "npm");
+    assert.equal(slugify("api"), "api");
   });
 
   test("isPathWithinRoot rejects traversal and symlink escapes", () => {
@@ -1126,6 +1154,13 @@ describe("storage/repository", () => {
     assert.equal(logsA[0].id, audit2.id);
     assert.equal(repo.listAuditLogs({ action: "apply_rule" }).length, 1);
     assert.equal(repo.listAuditLogs({ repoId: repoB.repoId }).length, 0);
+    assert.equal(repo.getAuditLog(audit1.id)?.id, audit1.id);
+    assert.equal(repo.getAuditLog(999999), null);
+    assert.equal(repo.getAuditLog(0), null);
+
+    const descEvents = repo.listToolEvents({ repoId: repoA.repoId, order: "desc" });
+    assert.equal(descEvents.length, 2);
+    assert.ok(descEvents[0].id > descEvents[1].id);
 
     repo.upsertCandidate({
       repoId: repoA.repoId,

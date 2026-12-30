@@ -5,6 +5,9 @@ import type { CandidateInput, LessonTier } from "../shared/types.js";
 import type { SniffedSignal } from "./heuristics.js";
 
 const SHORT_CONSTRAINT_MAX_CHARS = 600;
+const DEFAULT_CANDIDATE_TITLE_MAX_CHARS = 76;
+const TITLE_PREFIX_RE = /^((?:User correction|Fix|Workflow)\s*:\s*)/i;
+const REDACTED_TOKEN = "[REDACTED]";
 const STACK_FRAME_RE = /(?:^|\n)\s*at\s+[^\n]+(?:\([^)]*:\d+:\d+\)|[^\s():]+:\d+:\d+)/;
 const TRACEBACK_RE = /Traceback \(most recent call last\)/;
 const ENV_PITFALL_RE =
@@ -20,6 +23,152 @@ function cleanInline(text: string | undefined, fallback: string): string {
   if (typeof text !== "string") return fallback;
   const cleaned = redactSecrets(text).replace(/\s+/g, " ").trim();
   return cleaned || fallback;
+}
+
+interface TextSpan {
+  start: number;
+  end: number;
+}
+
+function findRedactedSpans(text: string): TextSpan[] {
+  const spans: TextSpan[] = [];
+  let cursor = 0;
+  while (cursor < text.length) {
+    const index = text.indexOf(REDACTED_TOKEN, cursor);
+    if (index < 0) break;
+    spans.push({ start: index, end: index + REDACTED_TOKEN.length });
+    cursor = index + REDACTED_TOKEN.length;
+  }
+  return spans;
+}
+
+function isInsideSpan(index: number, spans: readonly TextSpan[]): boolean {
+  for (const span of spans) {
+    if (index > span.start && index < span.end) return true;
+  }
+  return false;
+}
+
+function clampCutIndex(text: string, index: number, spans: readonly TextSpan[]): number {
+  let cut = Math.max(0, Math.min(text.length, index));
+  for (const span of spans) {
+    if (cut > span.start && cut < span.end) {
+      cut = span.start;
+      break;
+    }
+  }
+  if (cut > 0 && cut < text.length) {
+    const prevCode = text.charCodeAt(cut - 1);
+    if (prevCode >= 0xd800 && prevCode <= 0xdbff) {
+      cut -= 1;
+    }
+  }
+  return cut;
+}
+
+function findFirstSentenceEnd(body: string, spans: readonly TextSpan[]): number {
+  const minClauseLen = 12;
+  for (let i = minClauseLen; i < body.length; i += 1) {
+    if (isInsideSpan(i, spans)) continue;
+    const ch = body[i]!;
+    if (ch === "。" || ch === "！" || ch === "？" || ch === "；") {
+      return i;
+    }
+    if (
+      (ch === "." || ch === "!" || ch === "?" || ch === ";") &&
+      i + 1 < body.length &&
+      /\s/.test(body[i + 1]!)
+    ) {
+      return i;
+    }
+  }
+  return -1;
+}
+
+function trimTrailingEdgePunctuation(value: string): string {
+  return value.replace(/[\s,，、;；:：\-–—(（[【]+$/, "").trimEnd();
+}
+
+export function refineCandidateTitle(
+  rawTitle: string | undefined,
+  fallback: string,
+  maxChars: number = DEFAULT_CANDIDATE_TITLE_MAX_CHARS,
+): string {
+  const limit = Number.isFinite(maxChars)
+    ? Math.max(16, Math.floor(maxChars))
+    : DEFAULT_CANDIDATE_TITLE_MAX_CHARS;
+  const cleaned = cleanInline(rawTitle, fallback);
+  const prefixMatch = TITLE_PREFIX_RE.exec(cleaned);
+  let prefix = prefixMatch ? prefixMatch[1]! : "";
+  let body = prefix ? cleaned.slice(prefix.length).trim() : cleaned;
+  if (!body) {
+    prefix = "";
+    body = cleaned;
+  }
+
+  const bodySpans = findRedactedSpans(body);
+  const firstEnd = findFirstSentenceEnd(body, bodySpans);
+  if (firstEnd > 0) {
+    const tail = body.slice(firstEnd + 1).trim();
+    if (tail.length > 0) {
+      body = body.slice(0, firstEnd).trim();
+    }
+  }
+
+  const candidate = prefix ? `${prefix}${body}` : body;
+  if (candidate.length <= limit) return candidate;
+
+  const spans = findRedactedSpans(candidate);
+  const target = clampCutIndex(candidate, limit - 1, spans);
+  const minSentenceCut = Math.max(prefix.length + 12, Math.floor(limit * 0.45));
+  const minClauseCut = Math.max(prefix.length + 12, Math.floor(limit * 0.55));
+  const minSpaceCut = Math.max(prefix.length + 10, Math.floor(limit * 0.55));
+
+  // 1. Prefer cutting cleanly at a sentence-ending punctuation mark.
+  for (let i = Math.min(limit - 1, target); i >= minSentenceCut; i -= 1) {
+    if (isInsideSpan(i, spans)) continue;
+    const ch = candidate[i]!;
+    if (ch === "。" || ch === "！" || ch === "？" || ch === "；") {
+      const sliced = candidate.slice(0, i).trimEnd();
+      if (sliced.length >= minSentenceCut) return sliced;
+    }
+    if (
+      (ch === "." || ch === "!" || ch === "?" || ch === ";") &&
+      i + 1 < candidate.length &&
+      /\s/.test(candidate[i + 1]!)
+    ) {
+      const sliced = candidate.slice(0, i).trimEnd();
+      if (sliced.length >= minSentenceCut) return sliced;
+    }
+  }
+
+  // 2. Next prefer cutting at a clause punctuation boundary.
+  for (let i = target; i >= minClauseCut; i -= 1) {
+    if (isInsideSpan(i, spans)) continue;
+    const ch = candidate[i]!;
+    if (ch === "，" || ch === "、" || ch === "：") {
+      const sliced = trimTrailingEdgePunctuation(candidate.slice(0, i));
+      if (sliced.length >= minClauseCut) return `${sliced}…`;
+    }
+    if ((ch === "," || ch === ":") && i + 1 < candidate.length && /\s/.test(candidate[i + 1]!)) {
+      const sliced = trimTrailingEdgePunctuation(candidate.slice(0, i));
+      if (sliced.length >= minClauseCut) return `${sliced}…`;
+    }
+  }
+
+  // 3. Next prefer cutting at a whitespace boundary so English tokens are not split mid-word.
+  for (let i = target; i >= minSpaceCut; i -= 1) {
+    if (isInsideSpan(i, spans)) continue;
+    if (/\s/.test(candidate[i]!)) {
+      const sliced = trimTrailingEdgePunctuation(candidate.slice(0, i));
+      if (sliced.length >= minSpaceCut) return `${sliced}…`;
+    }
+  }
+
+  // 4. Fallback: cut safely at target without breaking [REDACTED] or surrogate pairs.
+  const safeCut = target > 0 ? target : Math.max(1, limit - 1);
+  const sliced = trimTrailingEdgePunctuation(candidate.slice(0, safeCut));
+  return `${sliced || candidate.slice(0, safeCut)}…`;
 }
 
 function cleanBlock(text: string | undefined, fallback: string): string {
@@ -148,7 +297,7 @@ function renderSignalSteps(signal: SniffedSignal): string[] {
 }
 
 export function renderRuleMarkdown(signal: SniffedSignal, _opts?: unknown): string {
-  const title = cleanInline(signal.title, "Untitled rule");
+  const title = refineCandidateTitle(signal.title, "Untitled rule");
   const problem = cleanBlock(signal.problemSummary, "See the recorded session evidence.");
   const resolution = cleanBlock(signal.resolutionSummary, "Apply the recorded fix.");
   const errorSignature = cleanInline(signal.errorSignature, "");
@@ -169,8 +318,8 @@ export function renderRuleMarkdown(signal: SniffedSignal, _opts?: unknown): stri
 }
 
 export function renderSkillMarkdown(signal: SniffedSignal, _opts?: unknown): string {
-  const title = cleanInline(signal.title, "Captured workflow");
-  const description = cleanInline(signal.title, "Captured workflow");
+  const title = refineCandidateTitle(signal.title, "Captured workflow");
+  const description = refineCandidateTitle(signal.title, "Captured workflow");
   const problem = cleanBlock(signal.problemSummary, "See the recorded session evidence.");
   const resolution = cleanBlock(signal.resolutionSummary, "Follow the recorded workflow steps.");
   const errorSignature = cleanInline(signal.errorSignature, "");
@@ -208,7 +357,7 @@ export function classifyAndDraft(
   opts: ClassifyOptions,
 ): CandidateInput {
   const tier = recommendTier(signal, opts);
-  const title = cleanInline(signal.title, "Untitled lesson").slice(0, 200);
+  const title = refineCandidateTitle(signal.title, "Untitled lesson");
   const problemSummary = cleanInline(signal.problemSummary, title).slice(0, 1200);
   const resolutionSummary = cleanInline(
     signal.resolutionSummary,

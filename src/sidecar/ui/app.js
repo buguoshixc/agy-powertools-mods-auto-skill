@@ -26,6 +26,21 @@
     archived: "已归档",
     superseded: "已替代",
   };
+  var AUDIT_ACTION_LABELS = {
+    apply_rule: "落盘 Rule",
+    apply_skill: "落盘 Skill",
+    apply_memory: "写入 Memory",
+    rollback: "回滚文件",
+    dismiss_candidate: "忽略候选",
+    batch_dismiss_candidates: "批量忽略候选",
+    restore_candidate: "恢复候选",
+    record_lesson: "手动记入 Memory",
+    record_lesson_candidate: "手动提交候选",
+    update_lesson: "编辑记忆",
+    archive_lesson: "归档记忆",
+    restore_lesson: "恢复记忆",
+    delete_lesson: "删除记忆",
+  };
   var TARGET_MODES = [
     { value: "rule_file", label: "Rule 文件（.agents/rules/）" },
     { value: "agents_md_block", label: "Rule 托管块（AGENTS.md）" },
@@ -42,6 +57,7 @@
     activeTab: "candidates",
     candidateStatus: "pending",
     candidates: [],
+    selectedCandidates: {},
     drafts: {},
     previews: {},
     expanded: {},
@@ -49,8 +65,14 @@
     lessons: [],
     lessonQuery: "",
     lessonTier: "",
+    lessonStatus: "active",
     lessonFormOpen: false,
+    lessonEdits: {},
+    confirmDeleteLessonId: "",
     manualDraft: { title: "", problem: "", solution: "", errorSignature: "", tags: "", tier: "memory" },
+    auditLogs: [],
+    rollbackPreviews: {},
+    confirmRollbackAuditId: 0,
     notice: null,
     lastRevision: "",
     lastPendingCandidates: 0,
@@ -121,6 +143,13 @@
     var date = new Date(iso);
     if (isNaN(date.getTime())) return iso;
     return date.toLocaleString();
+  }
+
+  function formatBytes(value) {
+    var num = Number(value);
+    if (!isFinite(num) || num < 0) num = 0;
+    if (num < 1024) return formatNumber(num) + " B";
+    return (num / 1024).toFixed(1) + " KB";
   }
 
   function findRepoById(repoId) {
@@ -265,6 +294,32 @@
     return false;
   }
 
+  function updateLessonEditDirty(editDraft) {
+    editDraft.dirty =
+      editDraft.title !== editDraft.baseTitle ||
+      editDraft.problem !== editDraft.baseProblem ||
+      editDraft.solution !== editDraft.baseSolution ||
+      editDraft.errorSignature !== editDraft.baseErrorSignature ||
+      editDraft.tags !== editDraft.baseTags;
+  }
+
+  function hasDirtyLessonEditDraft() {
+    var ids = Object.keys(state.lessonEdits);
+    for (var i = 0; i < ids.length; i += 1) {
+      var draft = state.lessonEdits[ids[i]];
+      if (draft && draft.dirty === true) return true;
+    }
+    return false;
+  }
+
+  function hasOpenInteractiveState() {
+    return (
+      Object.keys(state.lessonEdits).length > 0 ||
+      Boolean(state.confirmDeleteLessonId) ||
+      Boolean(state.confirmRollbackAuditId)
+    );
+  }
+
   function isEditableElementFocused() {
     var active = document.activeElement;
     if (!active || active === document.body || active === document.documentElement) return false;
@@ -275,7 +330,13 @@
   }
 
   function hasActiveEditingState() {
-    return hasDirtyCandidateDraft() || hasDirtyManualDraft() || isEditableElementFocused();
+    return (
+      hasDirtyCandidateDraft() ||
+      hasDirtyManualDraft() ||
+      hasDirtyLessonEditDraft() ||
+      hasOpenInteractiveState() ||
+      isEditableElementFocused()
+    );
   }
 
   function hasAnyPendingAction() {
@@ -327,6 +388,7 @@
     var overview = await apiRequest("GET", "/api/overview", { query: query });
     state.overview = overview;
     state.repos = Array.isArray(overview.repos) ? overview.repos : [];
+    state.auditLogs = Array.isArray(overview.recentAuditLogs) ? overview.recentAuditLogs : [];
     if (overview.activeRepo && overview.activeRepo.repoId) {
       state.activeRepoId = overview.activeRepo.repoId;
     } else if (state.activeRepoId && !findRepoById(state.activeRepoId)) {
@@ -342,8 +404,10 @@
     var data = await apiRequest("GET", "/api/candidates", { query: query });
     state.candidates = Array.isArray(data.candidates) ? data.candidates : [];
     var present = {};
+    var presentPending = {};
     state.candidates.forEach(function (candidate) {
       present[candidate.id] = true;
+      if (candidate.status === "pending") presentPending[candidate.id] = true;
       ensureDraft(candidate);
     });
     Object.keys(state.drafts).forEach(function (id) {
@@ -352,16 +416,30 @@
     Object.keys(state.previews).forEach(function (id) {
       if (!present[id]) delete state.previews[id];
     });
+    Object.keys(state.selectedCandidates).forEach(function (id) {
+      if (!presentPending[id]) delete state.selectedCandidates[id];
+    });
   }
 
   async function loadLessons() {
     var query = { includeGlobal: "true", limit: "200" };
     if (state.activeRepoId) query.repoId = state.activeRepoId;
     if (state.lessonTier) query.tier = state.lessonTier;
+    if (state.lessonStatus) query.status = state.lessonStatus;
     var text = state.lessonQuery.trim();
     if (text) query.q = text;
     var data = await apiRequest("GET", "/api/lessons", { query: query });
     state.lessons = Array.isArray(data.lessons) ? data.lessons : [];
+    var presentLessons = {};
+    state.lessons.forEach(function (lesson) {
+      presentLessons[lesson.id] = true;
+    });
+    Object.keys(state.lessonEdits).forEach(function (id) {
+      if (!presentLessons[id] && !state.lessonEdits[id].dirty) delete state.lessonEdits[id];
+    });
+    if (state.confirmDeleteLessonId && !presentLessons[state.confirmDeleteLessonId]) {
+      state.confirmDeleteLessonId = "";
+    }
   }
 
   async function refreshAll(options) {
@@ -548,11 +626,60 @@
       await apiRequest("POST", "/api/candidates/" + encodeURIComponent(candidateId) + "/dismiss");
       delete state.previews[candidateId];
       delete state.drafts[candidateId];
+      delete state.selectedCandidates[candidateId];
       setNotice("success", "已忽略该候选");
     } catch (error) {
       reportError(error);
     }
     setPending("dismiss:" + candidateId, false);
+    await refreshAll();
+  }
+
+  async function handleRestoreCandidate(candidateId) {
+    setPending("restore-cand:" + candidateId, true);
+    render();
+    try {
+      await apiRequest("POST", "/api/candidates/" + encodeURIComponent(candidateId) + "/restore");
+      setNotice("success", "已恢复该候选为待审状态");
+    } catch (error) {
+      reportError(error);
+    }
+    setPending("restore-cand:" + candidateId, false);
+    await refreshAll();
+  }
+
+  function getSelectedPendingCandidateIds() {
+    var ids = [];
+    state.candidates.forEach(function (candidate) {
+      if (candidate.status === "pending" && state.selectedCandidates[candidate.id]) {
+        ids.push(candidate.id);
+      }
+    });
+    return ids;
+  }
+
+  async function handleBatchDismiss() {
+    var ids = getSelectedPendingCandidateIds();
+    if (ids.length === 0) return;
+    setPending("batch-dismiss", true);
+    render();
+    try {
+      var result = await apiRequest("POST", "/api/candidates/batch-dismiss", {
+        body: { ids: ids },
+      });
+      ids.forEach(function (id) {
+        delete state.selectedCandidates[id];
+        delete state.previews[id];
+        delete state.drafts[id];
+      });
+      setNotice(
+        "success",
+        "批量忽略完成：已忽略 " + formatNumber(result.dismissedCount || 0) + " 条待审候选",
+      );
+    } catch (error) {
+      reportError(error);
+    }
+    setPending("batch-dismiss", false);
     await refreshAll();
   }
 
@@ -566,6 +693,135 @@
       reportError(error);
     }
     setPending("archive:" + lessonId, false);
+    await refreshAll();
+  }
+
+  async function handleRestoreLesson(lessonId) {
+    setPending("restore-lesson:" + lessonId, true);
+    render();
+    try {
+      await apiRequest("POST", "/api/lessons/" + encodeURIComponent(lessonId) + "/restore");
+      setNotice("success", "已恢复启用该记忆");
+    } catch (error) {
+      reportError(error);
+    }
+    setPending("restore-lesson:" + lessonId, false);
+    await refreshAll();
+  }
+
+  function startLessonEdit(lesson) {
+    var tagsText = Array.isArray(lesson.tags) ? lesson.tags.join(", ") : "";
+    state.lessonEdits[lesson.id] = {
+      title: lesson.title || "",
+      problem: lesson.problem || "",
+      solution: lesson.solution || "",
+      errorSignature: lesson.errorSignature || "",
+      tags: tagsText,
+      baseTitle: lesson.title || "",
+      baseProblem: lesson.problem || "",
+      baseSolution: lesson.solution || "",
+      baseErrorSignature: lesson.errorSignature || "",
+      baseTags: tagsText,
+      dirty: false,
+    };
+    state.confirmDeleteLessonId = "";
+    render();
+  }
+
+  function cancelLessonEdit(lessonId) {
+    delete state.lessonEdits[lessonId];
+    render();
+  }
+
+  async function handleLessonEditSubmit(lessonId, event) {
+    event.preventDefault();
+    var editDraft = state.lessonEdits[lessonId];
+    if (!editDraft) return;
+    if (!editDraft.title.trim() || !editDraft.problem.trim() || !editDraft.solution.trim()) {
+      setNotice("error", "标题、问题与方案均不能为空");
+      render();
+      return;
+    }
+    setPending("update-lesson:" + lessonId, true);
+    render();
+    try {
+      var tags = editDraft.tags
+        .split(/[,，]/)
+        .map(function (tag) {
+          return tag.trim();
+        })
+        .filter(function (tag) {
+          return tag.length > 0;
+        });
+      await apiRequest("PATCH", "/api/lessons/" + encodeURIComponent(lessonId), {
+        body: {
+          title: editDraft.title,
+          problem: editDraft.problem,
+          solution: editDraft.solution,
+          errorSignature: editDraft.errorSignature,
+          tags: tags,
+        },
+      });
+      delete state.lessonEdits[lessonId];
+      setNotice("success", "已更新本地 SQLite 记忆记录（不会静默修改仓库文件）");
+    } catch (error) {
+      reportError(error);
+    }
+    setPending("update-lesson:" + lessonId, false);
+    await refreshAll();
+  }
+
+  async function handleDeleteLesson(lessonId) {
+    setPending("delete-lesson:" + lessonId, true);
+    render();
+    try {
+      await apiRequest("DELETE", "/api/lessons/" + encodeURIComponent(lessonId));
+      delete state.lessonEdits[lessonId];
+      if (state.confirmDeleteLessonId === lessonId) state.confirmDeleteLessonId = "";
+      setNotice("success", "已删除 SQLite 记忆记录（不会删除已写入仓库的 Rule / Skill 文件）");
+    } catch (error) {
+      reportError(error);
+    }
+    setPending("delete-lesson:" + lessonId, false);
+    await refreshAll();
+  }
+
+  async function handleRollbackPreview(auditId) {
+    setPending("rollback-preview:" + auditId, true);
+    render();
+    try {
+      var preview = await apiRequest(
+        "POST",
+        "/api/audit/" + encodeURIComponent(String(auditId)) + "/rollback-preview",
+      );
+      state.rollbackPreviews[auditId] = preview;
+      setNotice("info", "已生成回滚预览：" + (preview.targetRelativePath || ""));
+    } catch (error) {
+      reportError(error);
+    }
+    setPending("rollback-preview:" + auditId, false);
+    render();
+  }
+
+  async function handleRollbackApply(auditId) {
+    setPending("rollback-apply:" + auditId, true);
+    render();
+    try {
+      var result = await apiRequest(
+        "POST",
+        "/api/audit/" + encodeURIComponent(String(auditId)) + "/rollback",
+      );
+      delete state.rollbackPreviews[auditId];
+      if (state.confirmRollbackAuditId === auditId) state.confirmRollbackAuditId = 0;
+      var msg = "已回滚文件：" + (result.targetRelativePath || "");
+      if (result.safetyBackupPath) {
+        msg += "；回滚前已自动备份当前文件：" + result.safetyBackupPath;
+      }
+      setNotice("success", msg);
+    } catch (error) {
+      reportError(error);
+    }
+    setPending("rollback-apply:" + auditId, false);
     await refreshAll();
   }
 
@@ -935,6 +1191,7 @@
     select.setAttribute("aria-label", "候选状态筛选");
     var filterOptions = [
       { value: "pending", label: "待审 (pending)" },
+      { value: "dismissed", label: "已忽略 (dismissed)" },
       { value: "all", label: "全部状态" },
     ];
     filterOptions.forEach(function (item) {
@@ -945,6 +1202,7 @@
     });
     select.addEventListener("change", function () {
       state.candidateStatus = select.value;
+      state.selectedCandidates = {};
       loadCandidates()
         .then(render)
         .catch(function (error) {
@@ -955,6 +1213,54 @@
     row.appendChild(select);
     bar.appendChild(row);
     bar.appendChild(el("span", cls("toolbar-count"), "共 " + state.candidates.length + " 条"));
+
+    var pendingCandidates = state.candidates.filter(function (candidate) {
+      return candidate.status === "pending";
+    });
+    if (pendingCandidates.length > 0) {
+      var selectedIds = getSelectedPendingCandidateIds();
+      var bulkBar = el("div", cls("bulk-bar"));
+      var selectAllLabel = el("label", cls("checkbox-label"));
+      var selectAllBox = el("input", cls("checkbox"));
+      selectAllBox.setAttribute("type", "checkbox");
+      selectAllBox.setAttribute("aria-label", "全选待审候选");
+      selectAllBox.checked =
+        pendingCandidates.length > 0 && selectedIds.length === pendingCandidates.length;
+      selectAllBox.addEventListener("change", function () {
+        if (selectAllBox.checked) {
+          pendingCandidates.forEach(function (candidate) {
+            state.selectedCandidates[candidate.id] = true;
+          });
+        } else {
+          pendingCandidates.forEach(function (candidate) {
+            delete state.selectedCandidates[candidate.id];
+          });
+        }
+        render();
+      });
+      selectAllLabel.appendChild(selectAllBox);
+      selectAllLabel.appendChild(el("span", "", "全选待审 (" + pendingCandidates.length + ")"));
+      bulkBar.appendChild(selectAllLabel);
+
+      var batchBusy = isPending("batch-dismiss");
+      var batchBtn = el(
+        "button",
+        cls("button") + " " + cls("button-danger") + " " + cls("button-small"),
+        batchBusy
+          ? "忽略中…"
+          : selectedIds.length > 0
+            ? "批量忽略 (" + selectedIds.length + ")"
+            : "批量忽略",
+      );
+      batchBtn.setAttribute("type", "button");
+      if (batchBusy || selectedIds.length === 0) batchBtn.setAttribute("disabled", "");
+      batchBtn.addEventListener("click", function () {
+        void handleBatchDismiss();
+      });
+      bulkBar.appendChild(batchBtn);
+      bar.appendChild(bulkBar);
+    }
+
     return bar;
   }
 
@@ -1051,7 +1357,21 @@
     var card = el("article", cls("card"));
 
     var header = el("div", cls("card-header"));
-    header.appendChild(el("h3", cls("card-title"), draft.title || candidate.title || "未命名候选"));
+    var titleWrap = el("div", cls("card-title-wrap"));
+    if (candidate.status === "pending") {
+      var checkBox = el("input", cls("checkbox"));
+      checkBox.setAttribute("type", "checkbox");
+      checkBox.setAttribute("aria-label", "选择候选：" + (draft.title || candidate.title || candidate.id));
+      checkBox.checked = Boolean(state.selectedCandidates[candidate.id]);
+      checkBox.addEventListener("change", function () {
+        if (checkBox.checked) state.selectedCandidates[candidate.id] = true;
+        else delete state.selectedCandidates[candidate.id];
+        render();
+      });
+      titleWrap.appendChild(checkBox);
+    }
+    titleWrap.appendChild(el("h3", cls("card-title"), draft.title || candidate.title || "未命名候选"));
+    header.appendChild(titleWrap);
     var badges = el("div", cls("card-badges"));
     badges.appendChild(
       el(
@@ -1176,6 +1496,19 @@
         void handleDismiss(candidate.id);
       });
       actions.appendChild(dismissBtn);
+    } else if (candidate.status === "dismissed") {
+      var restoreBusy = isPending("restore-cand:" + candidate.id);
+      var restoreBtn = el(
+        "button",
+        cls("button") + " " + cls("button-primary"),
+        restoreBusy ? "恢复中…" : "恢复待审",
+      );
+      restoreBtn.setAttribute("type", "button");
+      if (restoreBusy) restoreBtn.setAttribute("disabled", "");
+      restoreBtn.addEventListener("click", function () {
+        void handleRestoreCandidate(candidate.id);
+      });
+      actions.appendChild(restoreBtn);
     }
     card.appendChild(actions);
 
@@ -1346,8 +1679,95 @@
     return form;
   }
 
+  function renderLessonEditForm(lesson, editDraft) {
+    var form = el("form", cls("inline-edit"));
+
+    var titleInput = el("input", cls("input"));
+    titleInput.setAttribute("type", "text");
+    titleInput.setAttribute("aria-label", "编辑记忆标题");
+    titleInput.value = editDraft.title;
+    titleInput.addEventListener("input", function () {
+      editDraft.title = titleInput.value;
+      updateLessonEditDirty(editDraft);
+    });
+    form.appendChild(buildField("标题 *", titleInput));
+
+    var problemInput = el("textarea", cls("textarea"));
+    problemInput.setAttribute("aria-label", "编辑记忆问题");
+    problemInput.setAttribute("rows", "3");
+    problemInput.value = editDraft.problem;
+    problemInput.addEventListener("input", function () {
+      editDraft.problem = problemInput.value;
+      updateLessonEditDirty(editDraft);
+    });
+    form.appendChild(buildField("问题 *", problemInput));
+
+    var solutionInput = el("textarea", cls("textarea"));
+    solutionInput.setAttribute("aria-label", "编辑记忆方案");
+    solutionInput.setAttribute("rows", "3");
+    solutionInput.value = editDraft.solution;
+    solutionInput.addEventListener("input", function () {
+      editDraft.solution = solutionInput.value;
+      updateLessonEditDirty(editDraft);
+    });
+    form.appendChild(buildField("方案 *", solutionInput));
+
+    var errorInput = el("input", cls("input"));
+    errorInput.setAttribute("type", "text");
+    errorInput.setAttribute("aria-label", "编辑错误签名");
+    errorInput.value = editDraft.errorSignature;
+    errorInput.addEventListener("input", function () {
+      editDraft.errorSignature = errorInput.value;
+      updateLessonEditDirty(editDraft);
+    });
+    form.appendChild(buildField("错误签名（可选）", errorInput));
+
+    var tagsInput = el("input", cls("input"));
+    tagsInput.setAttribute("type", "text");
+    tagsInput.setAttribute("aria-label", "编辑标签");
+    tagsInput.setAttribute("placeholder", "逗号分隔，如 typescript, build");
+    tagsInput.value = editDraft.tags;
+    tagsInput.addEventListener("input", function () {
+      editDraft.tags = tagsInput.value;
+      updateLessonEditDirty(editDraft);
+    });
+    form.appendChild(
+      buildField(
+        "标签（可选）",
+        tagsInput,
+        "仅更新本地 SQLite 记忆记录并自动脱敏，不会静默修改仓库中已落盘的文件。",
+      ),
+    );
+
+    var actions = el("div", cls("form-actions"));
+    var saveBusy = isPending("update-lesson:" + lesson.id);
+    var cancelBtn = el("button", cls("button") + " " + cls("button-small"), "取消");
+    cancelBtn.setAttribute("type", "button");
+    if (saveBusy) cancelBtn.setAttribute("disabled", "");
+    cancelBtn.addEventListener("click", function () {
+      cancelLessonEdit(lesson.id);
+    });
+    actions.appendChild(cancelBtn);
+
+    var saveBtn = el(
+      "button",
+      cls("button") + " " + cls("button-primary") + " " + cls("button-small"),
+      saveBusy ? "保存中…" : "保存修改",
+    );
+    saveBtn.setAttribute("type", "submit");
+    if (saveBusy) saveBtn.setAttribute("disabled", "");
+    actions.appendChild(saveBtn);
+    form.appendChild(actions);
+
+    form.addEventListener("submit", function (event) {
+      void handleLessonEditSubmit(lesson.id, event);
+    });
+    return form;
+  }
+
   function renderLessonCard(lesson) {
     var card = el("article", cls("card"));
+    var editDraft = state.lessonEdits[lesson.id] || null;
 
     var header = el("div", cls("card-header"));
     header.appendChild(el("h3", cls("card-title"), lesson.title || "未命名记忆"));
@@ -1399,35 +1819,51 @@
       ),
     );
 
-    if (lesson.problem) {
-      var problemSection = el("div", cls("card-section"));
-      problemSection.appendChild(el("span", cls("card-section-title"), "问题"));
-      problemSection.appendChild(el("p", cls("lesson-problem"), lesson.problem));
-      card.appendChild(problemSection);
-    }
-    if (lesson.errorSignature) {
-      card.appendChild(el("pre", cls("card-code"), lesson.errorSignature));
-    }
-    if (lesson.solution) {
-      var solutionSection = el("div", cls("card-section"));
-      solutionSection.appendChild(el("span", cls("card-section-title"), "方案"));
-      solutionSection.appendChild(el("p", cls("lesson-solution"), lesson.solution));
-      card.appendChild(solutionSection);
-    }
-    if (Array.isArray(lesson.tags) && lesson.tags.length > 0) {
-      var tags = el("div", cls("tags"));
-      lesson.tags.forEach(function (tag) {
-        tags.appendChild(el("span", cls("tag"), tag));
-      });
-      card.appendChild(tags);
+    if (editDraft) {
+      card.appendChild(renderLessonEditForm(lesson, editDraft));
+    } else {
+      if (lesson.problem) {
+        var problemSection = el("div", cls("card-section"));
+        problemSection.appendChild(el("span", cls("card-section-title"), "问题"));
+        problemSection.appendChild(el("p", cls("lesson-problem"), lesson.problem));
+        card.appendChild(problemSection);
+      }
+      if (lesson.errorSignature) {
+        card.appendChild(el("pre", cls("card-code"), lesson.errorSignature));
+      }
+      if (lesson.solution) {
+        var solutionSection = el("div", cls("card-section"));
+        solutionSection.appendChild(el("span", cls("card-section-title"), "方案"));
+        solutionSection.appendChild(el("p", cls("lesson-solution"), lesson.solution));
+        card.appendChild(solutionSection);
+      }
+      if (Array.isArray(lesson.tags) && lesson.tags.length > 0) {
+        var tags = el("div", cls("tags"));
+        lesson.tags.forEach(function (tag) {
+          tags.appendChild(el("span", cls("tag"), tag));
+        });
+        card.appendChild(tags);
+      }
     }
 
+    var actions = el("div", cls("card-actions"));
+    var editBtn = el(
+      "button",
+      cls("button") + " " + cls("button-small"),
+      editDraft ? "收起编辑" : "编辑",
+    );
+    editBtn.setAttribute("type", "button");
+    editBtn.addEventListener("click", function () {
+      if (editDraft) cancelLessonEdit(lesson.id);
+      else startLessonEdit(lesson);
+    });
+    actions.appendChild(editBtn);
+
     if (lesson.status === "active") {
-      var actions = el("div", cls("card-actions"));
       var archiveBusy = isPending("archive:" + lesson.id);
       var archiveBtn = el(
         "button",
-        cls("button") + " " + cls("button-danger"),
+        cls("button") + " " + cls("button-small"),
         archiveBusy ? "归档中…" : "归档",
       );
       archiveBtn.setAttribute("type", "button");
@@ -1436,8 +1872,71 @@
         void handleArchive(lesson.id);
       });
       actions.appendChild(archiveBtn);
-      card.appendChild(actions);
+    } else if (lesson.status === "archived") {
+      var restoreBusy = isPending("restore-lesson:" + lesson.id);
+      var restoreBtn = el(
+        "button",
+        cls("button") + " " + cls("button-primary") + " " + cls("button-small"),
+        restoreBusy ? "恢复中…" : "恢复启用",
+      );
+      restoreBtn.setAttribute("type", "button");
+      if (restoreBusy) restoreBtn.setAttribute("disabled", "");
+      restoreBtn.addEventListener("click", function () {
+        void handleRestoreLesson(lesson.id);
+      });
+      actions.appendChild(restoreBtn);
     }
+
+    var deleteBusy = isPending("delete-lesson:" + lesson.id);
+    var deleteBtn = el(
+      "button",
+      cls("button") + " " + cls("button-danger") + " " + cls("button-small"),
+      deleteBusy ? "删除中…" : "删除",
+    );
+    deleteBtn.setAttribute("type", "button");
+    if (deleteBusy) deleteBtn.setAttribute("disabled", "");
+    deleteBtn.addEventListener("click", function () {
+      state.confirmDeleteLessonId = state.confirmDeleteLessonId === lesson.id ? "" : lesson.id;
+      render();
+    });
+    actions.appendChild(deleteBtn);
+    card.appendChild(actions);
+
+    if (state.confirmDeleteLessonId === lesson.id) {
+      var confirmBar = el("div", cls("confirm-bar"));
+      confirmBar.setAttribute("role", "alert");
+      confirmBar.appendChild(
+        el(
+          "span",
+          cls("confirm-text"),
+          "确认删除该 SQLite 记忆记录？此操作不会删除已写入仓库的 Rule / Skill 文件。",
+        ),
+      );
+      var confirmActions = el("div", cls("confirm-actions"));
+      var confirmBtn = el(
+        "button",
+        cls("button") + " " + cls("button-danger") + " " + cls("button-small"),
+        deleteBusy ? "删除中…" : "确认删除",
+      );
+      confirmBtn.setAttribute("type", "button");
+      if (deleteBusy) confirmBtn.setAttribute("disabled", "");
+      confirmBtn.addEventListener("click", function () {
+        void handleDeleteLesson(lesson.id);
+      });
+      confirmActions.appendChild(confirmBtn);
+
+      var cancelDelBtn = el("button", cls("button") + " " + cls("button-small"), "取消");
+      cancelDelBtn.setAttribute("type", "button");
+      if (deleteBusy) cancelDelBtn.setAttribute("disabled", "");
+      cancelDelBtn.addEventListener("click", function () {
+        state.confirmDeleteLessonId = "";
+        render();
+      });
+      confirmActions.appendChild(cancelDelBtn);
+      confirmBar.appendChild(confirmActions);
+      card.appendChild(confirmBar);
+    }
+
     return card;
   }
 
@@ -1493,6 +1992,30 @@
         });
     });
     toolbar.appendChild(tierSelect);
+
+    var statusSelect = el("select", cls("select") + " " + cls("toolbar-select"));
+    statusSelect.setAttribute("aria-label", "按状态筛选记忆");
+    var lessonStatusOptions = [
+      { value: "active", label: "活跃 (active)" },
+      { value: "archived", label: "已归档 (archived)" },
+      { value: "all", label: "全部状态 (all)" },
+    ];
+    lessonStatusOptions.forEach(function (item) {
+      var option = el("option", "", item.label);
+      option.value = item.value;
+      if (item.value === state.lessonStatus) option.setAttribute("selected", "");
+      statusSelect.appendChild(option);
+    });
+    statusSelect.addEventListener("change", function () {
+      state.lessonStatus = statusSelect.value;
+      loadLessons()
+        .then(render)
+        .catch(function (error) {
+          reportError(error);
+          render();
+        });
+    });
+    toolbar.appendChild(statusSelect);
 
     var toggleBtn = el(
       "button",
@@ -1656,6 +2179,23 @@
     });
     section.appendChild(grid);
 
+    var spoolStatus = overview.spoolStatus || null;
+    if (spoolStatus) {
+      var spoolGrid = el("div", cls("spool-grid"));
+      var spoolItems = [
+        { label: "Spool 大小", value: formatBytes(spoolStatus.fileSizeBytes || 0) },
+        { label: "已消费字节", value: formatBytes(spoolStatus.consumedBytes || 0) },
+        { label: "待处理字节", value: formatBytes(spoolStatus.pendingBytes || 0) },
+      ];
+      spoolItems.forEach(function (item) {
+        var cell = el("div", cls("stat"));
+        cell.appendChild(el("span", cls("stat-label"), item.label));
+        cell.appendChild(el("span", cls("stat-value"), item.value));
+        spoolGrid.appendChild(cell);
+      });
+      section.appendChild(spoolGrid);
+    }
+
     var activeRepo = overview.activeRepo;
     section.appendChild(
       el(
@@ -1671,8 +2211,10 @@
       el(
         "p",
         cls("section-note"),
-        "最近 Spool 同步：" +
-          (overview.spoolLastDrain ? formatTime(overview.spoolLastDrain) : "尚未同步"),
+        "最近 Spool 排空：" +
+          (overview.spoolLastDrain ? formatTime(overview.spoolLastDrain) : "尚未同步") +
+          " · 最近捕获事件：" +
+          (overview.lastCapturedEventAt ? formatTime(overview.lastCapturedEventAt) : "暂无事件"),
       ),
     );
     if (overview.dataDir) {
@@ -1781,9 +2323,222 @@
     return section;
   }
 
+  function renderRecentToolEventsSection() {
+    var section = el("section", cls("section"));
+    var title = el("h3", cls("section-title"));
+    title.appendChild(el("span", "", "最近 Hook 捕获事件流"));
+    var events =
+      state.overview && Array.isArray(state.overview.recentToolEvents)
+        ? state.overview.recentToolEvents
+        : [];
+    title.appendChild(
+      el("span", cls("badge") + " " + cls("badge-muted"), "最近 " + events.length + " 条"),
+    );
+    section.appendChild(title);
+
+    if (events.length === 0) {
+      section.appendChild(
+        el(
+          "p",
+          cls("muted-note"),
+          "暂无捕获到的 Hook 工具事件。在工作区执行命令或工具后将自动出现在此。",
+        ),
+      );
+      return section;
+    }
+
+    var list = el("div", cls("event-list"));
+    events.forEach(function (ev) {
+      var item = el("div", cls("event-item"));
+      var head = el("div", cls("event-head"));
+      head.appendChild(el("span", cls("badge") + " " + cls("badge-primary"), ev.toolName || "tool"));
+      head.appendChild(
+        el(
+          "span",
+          cls("badge") + " " + cls(ev.isError ? "badge-danger" : "badge-ok"),
+          ev.isError ? "报错" : "正常",
+        ),
+      );
+      if (ev.repoName) {
+        head.appendChild(el("span", cls("badge") + " " + cls("badge-muted"), ev.repoName));
+      }
+      item.appendChild(head);
+
+      var meta = el("div", cls("event-meta"));
+      meta.appendChild(el("span", "", formatTime(ev.createdAt)));
+      if (ev.conversationId) meta.appendChild(el("span", "", "会话：" + ev.conversationId));
+      item.appendChild(meta);
+
+      if (ev.commandSummary) {
+        item.appendChild(el("code", cls("event-cmd"), ev.commandSummary));
+      }
+      if (ev.isError && ev.errorSnippet) {
+        item.appendChild(el("pre", cls("card-code"), ev.errorSnippet));
+      }
+      list.appendChild(item);
+    });
+    section.appendChild(list);
+    return section;
+  }
+
+  function renderRollbackPreviewBox(preview) {
+    var box = el("div", cls("preview"));
+    var head = el("div", cls("preview-head"));
+    head.appendChild(el("span", cls("preview-label"), "回滚目标"));
+    head.appendChild(el("code", cls("code-inline"), preview.targetRelativePath || preview.targetAbsolutePath));
+    box.appendChild(head);
+
+    if (Array.isArray(preview.warnings) && preview.warnings.length > 0) {
+      var warningList = el("ul", cls("warnings"));
+      preview.warnings.forEach(function (warning) {
+        warningList.appendChild(el("li", cls("warning-item"), warning));
+      });
+      box.appendChild(warningList);
+    }
+
+    var diffText = typeof preview.unifiedDiff === "string" ? preview.unifiedDiff : "";
+    if (diffText.trim()) {
+      var diff = el("div", cls("diff"));
+      diffText
+        .replace(/\r\n/g, "\n")
+        .replace(/\n$/, "")
+        .split("\n")
+        .forEach(function (line) {
+          diff.appendChild(el("span", diffLineClass(line), line));
+        });
+      box.appendChild(diff);
+    } else {
+      box.appendChild(el("p", cls("muted-note"), "当前文件内容与备份一致（无 Diff）。"));
+    }
+    return box;
+  }
+
+  function renderAuditSection() {
+    var section = el("section", cls("section"));
+    var title = el("h3", cls("section-title"));
+    title.appendChild(el("span", "", "最近落盘与审计记录"));
+    var logs = Array.isArray(state.auditLogs) ? state.auditLogs : [];
+    title.appendChild(
+      el("span", cls("badge") + " " + cls("badge-muted"), "最近 " + logs.length + " 条"),
+    );
+    section.appendChild(title);
+
+    if (logs.length === 0) {
+      section.appendChild(el("p", cls("muted-note"), "暂无审计或落盘记录。"));
+      return section;
+    }
+
+    var list = el("div", cls("audit-list"));
+    logs.forEach(function (entry) {
+      var item = el("div", cls("audit-item"));
+      var head = el("div", cls("audit-head"));
+      var actionLabel = AUDIT_ACTION_LABELS[entry.action] || entry.action || "audit";
+      var actionBadge =
+        entry.action === "rollback"
+          ? "badge-warn"
+          : entry.action && entry.action.indexOf("apply_") === 0
+            ? "badge-ok"
+            : "badge-muted";
+      head.appendChild(el("span", cls("badge") + " " + cls(actionBadge), actionLabel));
+      head.appendChild(el("span", cls("toolbar-label"), "#" + entry.id));
+      head.appendChild(el("span", cls("toolbar-label"), formatTime(entry.createdAt)));
+      if (entry.canRollback) {
+        head.appendChild(el("span", cls("badge") + " " + cls("badge-primary"), "可回滚"));
+      }
+      item.appendChild(head);
+
+      var detailPath =
+        (entry.detail && typeof entry.detail.targetRelativePath === "string" && entry.detail.targetRelativePath) ||
+        entry.targetPath ||
+        "";
+      if (detailPath) {
+        item.appendChild(el("code", cls("code-inline"), detailPath));
+      } else if (entry.detail && typeof entry.detail.title === "string" && entry.detail.title) {
+        item.appendChild(el("p", cls("muted-note"), entry.detail.title));
+      }
+
+      if (entry.canRollback) {
+        var actions = el("div", cls("audit-actions"));
+        var previewBusy = isPending("rollback-preview:" + entry.id);
+        var previewBtn = el(
+          "button",
+          cls("button") + " " + cls("button-small"),
+          previewBusy ? "生成中…" : "预览回滚 Diff",
+        );
+        previewBtn.setAttribute("type", "button");
+        if (previewBusy) previewBtn.setAttribute("disabled", "");
+        previewBtn.addEventListener("click", function () {
+          void handleRollbackPreview(entry.id);
+        });
+        actions.appendChild(previewBtn);
+
+        var applyBusy = isPending("rollback-apply:" + entry.id);
+        var rollbackBtn = el(
+          "button",
+          cls("button") + " " + cls("button-danger") + " " + cls("button-small"),
+          applyBusy ? "回滚中…" : "确认回滚",
+        );
+        rollbackBtn.setAttribute("type", "button");
+        if (applyBusy) rollbackBtn.setAttribute("disabled", "");
+        rollbackBtn.addEventListener("click", function () {
+          state.confirmRollbackAuditId = state.confirmRollbackAuditId === entry.id ? 0 : entry.id;
+          render();
+        });
+        actions.appendChild(rollbackBtn);
+        item.appendChild(actions);
+
+        if (state.confirmRollbackAuditId === entry.id) {
+          var confirmBar = el("div", cls("confirm-bar"));
+          confirmBar.setAttribute("role", "alert");
+          confirmBar.appendChild(
+            el(
+              "span",
+              cls("confirm-text"),
+              "确认将目标文件还原到此备份？回滚前会自动为当前文件再留一份安全备份。",
+            ),
+          );
+          var confirmActions = el("div", cls("confirm-actions"));
+          var execBtn = el(
+            "button",
+            cls("button") + " " + cls("button-danger") + " " + cls("button-small"),
+            applyBusy ? "回滚中…" : "执行回滚",
+          );
+          execBtn.setAttribute("type", "button");
+          if (applyBusy) execBtn.setAttribute("disabled", "");
+          execBtn.addEventListener("click", function () {
+            void handleRollbackApply(entry.id);
+          });
+          confirmActions.appendChild(execBtn);
+
+          var cancelRbBtn = el("button", cls("button") + " " + cls("button-small"), "取消");
+          cancelRbBtn.setAttribute("type", "button");
+          if (applyBusy) cancelRbBtn.setAttribute("disabled", "");
+          cancelRbBtn.addEventListener("click", function () {
+            state.confirmRollbackAuditId = 0;
+            render();
+          });
+          confirmActions.appendChild(cancelRbBtn);
+          confirmBar.appendChild(confirmActions);
+          item.appendChild(confirmBar);
+        }
+
+        var rbPreview = state.rollbackPreviews[entry.id];
+        if (rbPreview) {
+          item.appendChild(renderRollbackPreviewBox(rbPreview));
+        }
+      }
+
+      list.appendChild(item);
+    });
+    section.appendChild(list);
+    return section;
+  }
+
   function renderDiagnosticsPanel(panel) {
     panel.appendChild(renderBudgetSection());
     panel.appendChild(renderStatsSection());
+    panel.appendChild(renderRecentToolEventsSection());
+    panel.appendChild(renderAuditSection());
     panel.appendChild(renderProvidersSection());
   }
 

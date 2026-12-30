@@ -37,6 +37,15 @@ export interface DrainSpoolResult {
   suppressedCandidates: number;
 }
 
+export interface SpoolStatus {
+  spoolPath: string;
+  exists: boolean;
+  fileSizeBytes: number;
+  consumedBytes: number;
+  pendingBytes: number;
+  offsetUpdatedAt: string | null;
+}
+
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
@@ -67,20 +76,57 @@ function offsetFilePath(dataDir: string): string {
   return join(dataDir, "spool", "events.offset.json");
 }
 
-function readConsumedOffset(offsetPath: string): number {
+function readOffsetMetadata(offsetPath: string): { offset: number; updatedAt: string | null } {
   try {
     const parsed: unknown = JSON.parse(readFileSync(offsetPath, "utf8"));
     if (typeof parsed === "number" && Number.isFinite(parsed) && parsed > 0) {
-      return Math.floor(parsed);
+      return { offset: Math.floor(parsed), updatedAt: null };
     }
-    if (!isRecord(parsed)) return 0;
+    if (!isRecord(parsed)) return { offset: 0, updatedAt: null };
     const raw = parsed.byteOffset ?? parsed.offset ?? parsed.consumedBytes;
     const value = typeof raw === "number" ? raw : typeof raw === "string" ? Number(raw) : NaN;
-    if (Number.isFinite(value) && value > 0) return Math.floor(value);
+    const offset = Number.isFinite(value) && value > 0 ? Math.floor(value) : 0;
+    const updatedAt =
+      typeof parsed.updatedAt === "string" && parsed.updatedAt.trim()
+        ? parsed.updatedAt.trim()
+        : null;
+    return { offset, updatedAt };
   } catch {
     // Missing or malformed offset metadata means no bytes have been consumed yet.
   }
-  return 0;
+  return { offset: 0, updatedAt: null };
+}
+
+function readConsumedOffset(offsetPath: string): number {
+  return readOffsetMetadata(offsetPath).offset;
+}
+
+export function getSpoolStatus(dataDir: string): SpoolStatus {
+  const spoolPath = resolveSpoolPath(dataDir);
+  const offsetPath = offsetFilePath(dataDir);
+  let exists = false;
+  let fileSizeBytes = 0;
+  try {
+    const stats = statSync(spoolPath);
+    if (stats.isFile()) {
+      exists = true;
+      fileSizeBytes = Math.max(0, stats.size);
+    }
+  } catch {
+    exists = false;
+    fileSizeBytes = 0;
+  }
+  const meta = readOffsetMetadata(offsetPath);
+  const consumedBytes = exists ? Math.min(meta.offset, fileSizeBytes) : 0;
+  const pendingBytes = exists ? Math.max(0, fileSizeBytes - consumedBytes) : 0;
+  return {
+    spoolPath,
+    exists,
+    fileSizeBytes,
+    consumedBytes,
+    pendingBytes,
+    offsetUpdatedAt: meta.updatedAt,
+  };
 }
 
 function writeConsumedOffset(offsetPath: string, offset: number): void {

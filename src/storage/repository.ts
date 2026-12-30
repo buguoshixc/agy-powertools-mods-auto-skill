@@ -415,6 +415,7 @@ export class AutoSkillRepository {
     conversationId?: string;
     repoId?: string;
     limit?: number;
+    order?: "asc" | "desc";
   } = {}): ToolEventRecord[] {
     const where: string[] = [];
     const params: SqlParam[] = [];
@@ -427,10 +428,11 @@ export class AutoSkillRepository {
       params.push(filter.repoId);
     }
     const limit = clampLimit(filter.limit, 200, 1000);
+    const direction = filter.order === "desc" ? "DESC" : "ASC";
     const whereSql = where.length > 0 ? ` WHERE ${where.join(" AND ")}` : "";
     params.push(limit);
     return this.db
-      .prepare(`SELECT * FROM tool_events${whereSql} ORDER BY id ASC LIMIT ?`)
+      .prepare(`SELECT * FROM tool_events${whereSql} ORDER BY id ${direction} LIMIT ?`)
       .all(...params)
       .map(mapToolEventRow);
   }
@@ -818,13 +820,17 @@ export class AutoSkillRepository {
 
   private queryFts(
     ftsQuery: string,
-    status: LessonStatus,
+    status: LessonStatus | "all",
     tier: LessonTier | undefined,
     repoId: string | undefined,
     includeGlobal: boolean,
   ): SqlRow[] {
-    const where = ["lessons_fts MATCH ?", "l.status = ?"];
-    const params: SqlParam[] = [ftsQuery, status];
+    const where = ["lessons_fts MATCH ?"];
+    const params: SqlParam[] = [ftsQuery];
+    if (status !== "all") {
+      where.push("l.status = ?");
+      params.push(status);
+    }
     if (tier) {
       where.push("l.tier = ?");
       params.push(tier);
@@ -843,13 +849,17 @@ export class AutoSkillRepository {
 
   private queryLike(
     tokens: string[],
-    status: LessonStatus,
+    status: LessonStatus | "all",
     tier: LessonTier | undefined,
     repoId: string | undefined,
     includeGlobal: boolean,
   ): SqlRow[] {
-    const where = ["l.status = ?"];
-    const params: SqlParam[] = [status];
+    const where: string[] = [];
+    const params: SqlParam[] = [];
+    if (status !== "all") {
+      where.push("l.status = ?");
+      params.push(status);
+    }
     if (tier) {
       where.push("l.tier = ?");
       params.push(tier);
@@ -864,10 +874,11 @@ export class AutoSkillRepository {
       }
       where.push(`(${fieldClauses.join(" OR ")})`);
     }
+    const whereSql = where.length > 0 ? ` WHERE ${where.join(" AND ")}` : "";
     const sql = `
       SELECT l.*
       FROM lessons l
-      WHERE ${where.join(" AND ")}
+      ${whereSql}
       ORDER BY l.updated_at DESC, l.rowid DESC
       LIMIT ${MAX_CANDIDATE_SCAN}
     `;
@@ -1030,6 +1041,12 @@ export class AutoSkillRepository {
     const row = this.db.prepare("SELECT * FROM audit_log WHERE id = ?").get(id);
     if (!row) throw new Error("Failed to read inserted audit log");
     return mapAuditLogRow(row);
+  }
+
+  getAuditLog(id: number): AuditLogRecord | null {
+    if (!Number.isInteger(id) || id <= 0) return null;
+    const row = this.db.prepare("SELECT * FROM audit_log WHERE id = ?").get(id);
+    return row ? mapAuditLogRow(row) : null;
   }
 
   listAuditLogs(filter: { repoId?: string; action?: string; limit?: number } = {}): AuditLogRecord[] {

@@ -31,6 +31,7 @@ import {
 } from "../shared/paths.js";
 import { redactSecrets } from "../shared/redact.js";
 import type {
+  AuditLogRecord,
   CandidateStatus,
   LessonInput,
   LessonRecord,
@@ -79,6 +80,35 @@ export interface PromotionResult {
   targetRelativePath: string | null;
   backupPath: string | null;
   unifiedDiff: string;
+}
+
+export interface RollbackOptions {
+  dataDir: string;
+  repo: AutoSkillRepository;
+}
+
+export interface RollbackPreview {
+  auditLogId: number;
+  repoId: string;
+  targetRelativePath: string;
+  targetAbsolutePath: string;
+  backupPath: string;
+  targetExists: boolean;
+  nextContent: string;
+  unifiedDiff: string;
+  warnings: string[];
+}
+
+export interface RollbackResult {
+  ok: true;
+  auditLogId: number;
+  repoId: string;
+  targetRelativePath: string;
+  targetAbsolutePath: string;
+  restoredFromBackupPath: string;
+  safetyBackupPath: string | null;
+  unifiedDiff: string;
+  rollbackAuditLog: AuditLogRecord;
 }
 
 export interface LessonDocumentInput {
@@ -680,5 +710,245 @@ export function applyPromotion(req: PromotionRequest, repo: AutoSkillRepository)
     targetRelativePath: preview.targetRelativePath,
     backupPath,
     unifiedDiff: preview.unifiedDiff,
+  };
+}
+
+function compareNormalizedPath(value: string): string {
+  const resolved = resolve(value);
+  return process.platform === "win32" ? resolved.toLowerCase() : resolved;
+}
+
+function assertSafeBackupFile(dataDirRaw: string, rawBackupPath: string): string {
+  const trimmedDataDir = typeof dataDirRaw === "string" ? dataDirRaw.trim() : "";
+  if (!trimmedDataDir) {
+    throw new Error("dataDir is required for rollback");
+  }
+  const trimmedBackup = typeof rawBackupPath === "string" ? rawBackupPath.trim() : "";
+  if (!trimmedBackup) {
+    throw new Error("Audit log has no backup file to roll back");
+  }
+
+  const dataDir = resolve(trimmedDataDir);
+  const backupsRoot = resolve(dataDir, "backups");
+  let backupsRootStats;
+  try {
+    backupsRootStats = lstatSync(backupsRoot);
+  } catch {
+    throw new Error(`Backups directory does not exist: ${backupsRoot}`);
+  }
+  if (backupsRootStats.isSymbolicLink() || !backupsRootStats.isDirectory()) {
+    throw new Error(`Refusing to read backup from symbolic link or non-directory: ${backupsRoot}`);
+  }
+  try {
+    const realDataDir = realpathSync.native(dataDir);
+    const realBackupsRoot = realpathSync.native(backupsRoot);
+    if (compareNormalizedPath(realBackupsRoot) !== compareNormalizedPath(join(realDataDir, "backups"))) {
+      throw new Error(`Refusing to read backup through symbolic link: ${backupsRoot}`);
+    }
+  } catch (error) {
+    if (error instanceof Error && /Refusing to read backup/i.test(error.message)) throw error;
+    throw new Error(`Unable to verify backups directory realpath: ${backupsRoot}`);
+  }
+
+  const backupAbsolutePath = resolve(trimmedBackup);
+  const rel = relative(backupsRoot, backupAbsolutePath);
+  if (!rel || rel === "." || rel === ".." || rel.startsWith(`..${sep}`) || isAbsolute(rel)) {
+    throw new Error(`Refusing to read backup outside backups directory: ${backupAbsolutePath}`);
+  }
+  if (isForbiddenTargetPath(backupAbsolutePath)) {
+    throw new Error(`Refusing to read forbidden backup path: ${backupAbsolutePath}`);
+  }
+
+  // Verify every segment from backupsRoot down to the backup file has no symlinks/junctions.
+  assertNoSymlinkAlongPath(backupsRoot, backupAbsolutePath);
+
+  if (!isPathWithinRoot(backupsRoot, backupAbsolutePath)) {
+    throw new Error(`Refusing to read backup outside backups directory: ${backupAbsolutePath}`);
+  }
+
+  let backupStats;
+  try {
+    backupStats = lstatSync(backupAbsolutePath);
+  } catch {
+    throw new Error(`Backup file does not exist: ${backupAbsolutePath}`);
+  }
+  if (backupStats.isSymbolicLink()) {
+    throw new Error(`Refusing to read backup symbolic link: ${backupAbsolutePath}`);
+  }
+  if (!backupStats.isFile()) {
+    throw new Error(`Backup path is not a regular file: ${backupAbsolutePath}`);
+  }
+  return backupAbsolutePath;
+}
+
+function resolveRollbackContext(
+  audit: AuditLogRecord,
+  dataDirRaw: string,
+  repo: AutoSkillRepository,
+): {
+  dataDir: string;
+  repoRoot: string;
+  target: ResolvedTarget;
+  backupAbsolutePath: string;
+} {
+  if (!audit.targetPath || !audit.targetPath.trim()) {
+    throw new Error(`Audit log #${audit.id} has no target file path`);
+  }
+  if (!audit.backupPath || !audit.backupPath.trim()) {
+    throw new Error(`Audit log #${audit.id} has no backup file path`);
+  }
+
+  const repoRecord = repo.getRepo(audit.repoId);
+  if (!repoRecord) {
+    throw new Error(`Repository record not found for audit log #${audit.id}: ${audit.repoId}`);
+  }
+  const repoRoot = validateRepoRoot(repoRecord.rootPath);
+  const backupAbsolutePath = assertSafeBackupFile(dataDirRaw, audit.backupPath);
+
+  const targetAbsolutePath = resolve(audit.targetPath);
+  const rel = relative(repoRoot, targetAbsolutePath);
+  if (!rel || rel === "." || rel === ".." || rel.startsWith(`..${sep}`) || isAbsolute(rel)) {
+    throw new Error(`Refusing to roll back outside repository root: ${targetAbsolutePath}`);
+  }
+  const target: ResolvedTarget = {
+    relativePath: rel.split(sep).join("/"),
+    absolutePath: targetAbsolutePath,
+  };
+  assertSafeTarget(repoRoot, target);
+
+  return {
+    dataDir: resolve(dataDirRaw),
+    repoRoot,
+    target,
+    backupAbsolutePath,
+  };
+}
+
+function writeFileAtomically(targetAbsolutePath: string, content: string): void {
+  const tmpPath = join(
+    dirname(targetAbsolutePath),
+    `.${basename(targetAbsolutePath)}.tmp.${process.pid}.${randomBytes(6).toString("hex")}`,
+  );
+  try {
+    const fd = openSync(tmpPath, "wx", 0o644);
+    try {
+      writeFileSync(fd, content, "utf8");
+      fsyncSync(fd);
+    } finally {
+      closeSync(fd);
+    }
+    renameSync(tmpPath, targetAbsolutePath);
+  } catch (error) {
+    try {
+      unlinkSync(tmpPath);
+    } catch {
+      // Ignore cleanup failures so the original write error is preserved.
+    }
+    throw error;
+  }
+}
+
+export function isAuditLogRollbackable(audit: AuditLogRecord, opts: RollbackOptions): boolean {
+  if (!audit || !audit.targetPath || !audit.backupPath) return false;
+  try {
+    resolveRollbackContext(audit, opts.dataDir, opts.repo);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export function previewRollback(auditLogId: number, opts: RollbackOptions): RollbackPreview {
+  const audit = opts.repo.getAuditLog(auditLogId);
+  if (!audit) {
+    throw new Error(`Audit log not found: ${auditLogId}`);
+  }
+  const ctx = resolveRollbackContext(audit, opts.dataDir, opts.repo);
+  const backupContent = readFileSync(ctx.backupAbsolutePath, "utf8");
+  const existing = readExistingTarget(ctx.target);
+  const unifiedDiff = createUnifiedDiff(existing.content, backupContent, {
+    filePath: ctx.target.relativePath,
+  });
+
+  const warnings: string[] = [];
+  if (!existing.exists) {
+    warnings.push(
+      `Target file currently does not exist and will be recreated from backup: ${ctx.target.relativePath}`,
+    );
+  } else if (existing.content === backupContent) {
+    warnings.push("Target file already matches the backup content.");
+  }
+
+  return {
+    auditLogId: audit.id,
+    repoId: audit.repoId,
+    targetRelativePath: ctx.target.relativePath,
+    targetAbsolutePath: ctx.target.absolutePath,
+    backupPath: ctx.backupAbsolutePath,
+    targetExists: existing.exists,
+    nextContent: backupContent,
+    unifiedDiff,
+    warnings,
+  };
+}
+
+export function applyRollback(auditLogId: number, opts: RollbackOptions): RollbackResult {
+  const audit = opts.repo.getAuditLog(auditLogId);
+  if (!audit) {
+    throw new Error(`Audit log not found: ${auditLogId}`);
+  }
+  const ctx = resolveRollbackContext(audit, opts.dataDir, opts.repo);
+  const backupContent = readFileSync(ctx.backupAbsolutePath, "utf8");
+  const existing = readExistingTarget(ctx.target);
+  const unifiedDiff = createUnifiedDiff(existing.content, backupContent, {
+    filePath: ctx.target.relativePath,
+  });
+
+  // Re-validate immediately before filesystem mutation to narrow TOCTOU windows.
+  assertSafeTarget(ctx.repoRoot, ctx.target);
+  assertSafeBackupFile(ctx.dataDir, ctx.backupAbsolutePath);
+
+  let safetyBackupPath: string | null = null;
+  if (existing.exists) {
+    const backupDir = resolveBackupDir(ctx.dataDir, audit.repoId);
+    mkdirSync(backupDir, { recursive: true });
+    const stamp = new Date().toISOString().replace(/[:.]/g, "-");
+    const suffix = randomBytes(4).toString("hex");
+    safetyBackupPath = join(
+      backupDir,
+      `${basename(ctx.target.absolutePath)}.${stamp}.${suffix}.bak`,
+    );
+    assertNoSymlinkAlongPath(resolve(ctx.dataDir, "backups"), safetyBackupPath);
+    copyFileSync(ctx.target.absolutePath, safetyBackupPath);
+  }
+
+  mkdirSync(dirname(ctx.target.absolutePath), { recursive: true });
+  assertNoSymlinkAlongPath(ctx.repoRoot, ctx.target.absolutePath);
+  writeFileAtomically(ctx.target.absolutePath, backupContent);
+
+  const rollbackAuditLog = opts.repo.insertAuditLog({
+    repoId: audit.repoId,
+    action: "rollback",
+    targetPath: ctx.target.absolutePath,
+    backupPath: safetyBackupPath ?? "",
+    detail: {
+      sourceAuditLogId: audit.id,
+      sourceAction: audit.action,
+      restoredFromBackupPath: ctx.backupAbsolutePath,
+      targetRelativePath: ctx.target.relativePath,
+      bytes: Buffer.byteLength(backupContent, "utf8"),
+    },
+  });
+
+  return {
+    ok: true,
+    auditLogId: audit.id,
+    repoId: audit.repoId,
+    targetRelativePath: ctx.target.relativePath,
+    targetAbsolutePath: ctx.target.absolutePath,
+    restoredFromBackupPath: ctx.backupAbsolutePath,
+    safetyBackupPath,
+    unifiedDiff,
+    rollbackAuditLog,
   };
 }

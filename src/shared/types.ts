@@ -164,7 +164,7 @@ export interface LessonRecord {
 export interface LessonSearchOptions {
   repoId?: string;
   tier?: LessonTier;
-  status?: LessonStatus;
+  status?: LessonStatus | "all";
   limit?: number;
   includeGlobal?: boolean;
   recordHits?: boolean;

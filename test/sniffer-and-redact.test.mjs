@@ -16,11 +16,12 @@ import { handleHookPayload } from "../dist/hooks/entry.js";
 import { AutoSkillRepository, openAutoSkillDb } from "../dist/index.js";
 import {
   classifyAndDraft,
+  refineCandidateTitle,
   renderRuleMarkdown,
   renderSkillMarkdown,
 } from "../dist/sniffer/classifier.js";
 import { sniffSignals } from "../dist/sniffer/heuristics.js";
-import { drainSpool } from "../dist/sniffer/processor.js";
+import { drainSpool, getSpoolStatus } from "../dist/sniffer/processor.js";
 import { readTranscriptIncremental } from "../dist/sniffer/transcript-reader.js";
 
 const tempRoot = mkdtempSync(join(tmpdir(), "agy-auto-skill-sniffer-test-"));
@@ -743,6 +744,56 @@ describe("sniffer/classifier", () => {
       "memory",
     );
   });
+
+  test("refines long Chinese/bilingual candidate titles without losing summaries, fingerprint, or [REDACTED]", () => {
+    const multiSentenceSignal = {
+      signalType: "user_correction",
+      confidence: 0.9,
+      title:
+        "User correction: 不要再用 npm run test-old 了，以后必须使用 pnpm test --filter api。顺便以后提交前也要记得检查所有包的版本号和锁文件。",
+      problemSummary:
+        "User corrected the approach: 不要再用 npm run test-old 了，以后必须使用 pnpm test --filter api。顺便以后提交前也要记得检查所有包的版本号和锁文件。",
+      errorSignature: "",
+      resolutionSummary: "Replace/avoid as requested (pnpm test --filter api)",
+      steps: ["Apply directive"],
+      evidence: { signal: "user_correction" },
+    };
+    const refined = classifyAndDraft(multiSentenceSignal, { repoId: "r1", conversationId: "c1" });
+    assert.ok(refined.title.length <= 76, `title too long: ${refined.title}`);
+    assert.equal(
+      refined.title,
+      "User correction: 不要再用 npm run test-old 了，以后必须使用 pnpm test --filter api",
+    );
+    assert.equal(refined.title.includes("版本号"), false);
+    assert.ok(refined.problemSummary.includes("版本号和锁文件"), "problemSummary must keep full context");
+    assert.equal(refined.resolutionSummary, multiSentenceSignal.resolutionSummary);
+    assert.equal(refined.draftMarkdown, renderRuleMarkdown(multiSentenceSignal));
+    assert.equal(
+      refined.fingerprint,
+      classifyAndDraft(multiSentenceSignal, { repoId: "r1", conversationId: "c1" }).fingerprint,
+    );
+
+    // Long single-sentence mixed title cuts at natural word/punctuation boundary.
+    const longSingleTitle = refineCandidateTitle(
+      "User correction: 不要再用 npm run test-old 了，这个仓库以后必须使用 pnpm test --filter api 来跑单测",
+      "Fallback",
+    );
+    assert.ok(longSingleTitle.length <= 76);
+    assert.ok(longSingleTitle.includes("pnpm test --filter api"));
+    assert.ok(longSingleTitle.endsWith("…"));
+
+    // Secret near the truncation boundary must never break [REDACTED] into a partial token.
+    const secret = "sk-proj-abcdefghijklmnopqrstuvwxyz123456";
+    const secretTitle = refineCandidateTitle(
+      `Fix: Calling deployment endpoint with a fairly long prefix and token=${secret} failed with timeout`,
+      "Fallback",
+      76,
+    );
+    assert.ok(secretTitle.length <= 76);
+    assert.equal(secretTitle.includes(secret), false);
+    assert.equal(/\[REDACT(?!ED\])/.test(secretTitle), false, `broken placeholder: ${secretTitle}`);
+    assert.equal(/\[R(?:E(?:D(?:A(?:C(?:T(?:E(?:D)?)?)?)?)?)?)?…$/.test(secretTitle), false);
+  });
 });
 
 describe("sniffer/processor", () => {
@@ -1097,5 +1148,12 @@ describe("sniffer/processor", () => {
     assert.equal(offsetInfo.offset, 0);
     assert.equal(offsetInfo.byteOffset, 0);
     assert.equal(repo.listToolEvents({ conversationId: "conv-big" }).length, 6);
+
+    const statusAfterCompact = getSpoolStatus(dataDir);
+    assert.equal(statusAfterCompact.exists, true);
+    assert.equal(statusAfterCompact.fileSizeBytes, 0);
+    assert.equal(statusAfterCompact.consumedBytes, 0);
+    assert.equal(statusAfterCompact.pendingBytes, 0);
+    assert.equal(typeof statusAfterCompact.offsetUpdatedAt, "string");
   });
 });

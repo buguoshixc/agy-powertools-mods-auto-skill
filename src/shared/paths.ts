@@ -127,21 +127,47 @@ function hashFragment(text: string, length: number): string {
   return createHash("sha256").update(text, "utf8").digest("hex").slice(0, length);
 }
 
+function truncateSlugAtWordBoundary(slug: string, limit: number): string {
+  if (slug.length <= limit) return slug;
+  if (slug[limit] === "-") {
+    return slug.slice(0, limit).replace(/-+$/, "");
+  }
+  const lastDash = slug.lastIndexOf("-", limit);
+  if (lastDash >= 2) {
+    return slug.slice(0, lastDash).replace(/-+$/, "");
+  }
+  return slug.slice(0, limit).replace(/-+$/, "");
+}
+
+function hasStrippedNonLatinLetters(normalized: string): boolean {
+  const lettersOnly = normalized.replace(/[^\p{L}]/gu, "");
+  return /[^\x00-\x7f]/.test(lettersOnly);
+}
+
 export function slugify(text: string, maxLen = 48): string {
   const input = typeof text === "string" ? text : "";
   const requested = Number.isFinite(maxLen) ? Math.floor(maxLen) : 48;
   const limit = Math.max(2, Math.min(49, requested));
-  let slug = input
-    .normalize("NFKD")
-    .replace(/[\u0300-\u036f]/g, "")
+  const normalized = input.normalize("NFKD").replace(/[\u0300-\u036f]/g, "");
+  const nonLatin = hasStrippedNonLatinLetters(normalized);
+  let slug = normalized
     .toLowerCase()
     .replace(/[^a-z0-9]+/g, "-")
     .replace(/^-+/, "")
     .replace(/-+$/, "");
   if (slug.length > limit) {
-    slug = slug.slice(0, limit).replace(/-+$/, "");
+    slug = truncateSlugAtWordBoundary(slug, limit);
   }
-  if (slug.length >= 2 && SKILL_SLUG_RE.test(slug)) return slug;
+  if (nonLatin && slug.length >= 2 && slug.length < 6) {
+    const hash = hashFragment(input, 6);
+    if (limit >= slug.length + 3) {
+      const hashLen = Math.min(6, limit - slug.length - 1);
+      const suffixed = `${slug}-${hash.slice(0, hashLen)}`;
+      if (SKILL_SLUG_RE.test(suffixed)) return suffixed;
+    }
+  } else if (slug.length >= 2 && SKILL_SLUG_RE.test(slug)) {
+    return slug;
+  }
   const hash = hashFragment(input, 8);
   if (limit >= 15) return `lesson-${hash}`;
   if (limit >= 4) return `l-${hash.slice(0, limit - 2)}`;

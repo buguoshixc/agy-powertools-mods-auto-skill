@@ -143,11 +143,14 @@ describe("sidecar HTTP server", () => {
   test("rejects missing or wrong tokens on /api/* and enforces body size limit", async () => {
     const guarded = [
       ["GET", "/api/overview"],
+      ["GET", "/api/diagnostics"],
       ["GET", "/api/revision"],
       ["POST", "/api/drain"],
       ["GET", "/api/candidates"],
+      ["POST", "/api/candidates/batch-dismiss"],
       ["GET", "/api/lessons"],
       ["POST", "/api/lessons"],
+      ["GET", "/api/audit"],
     ];
     for (const [method, path] of guarded) {
       const noToken = await fetch(`${server.origin}${path}`, { method });
@@ -790,6 +793,266 @@ describe("sidecar HTTP server", () => {
     assert.equal(JSON.stringify(meta).includes(fakeSecret), false);
     assert.ok(meta.providers[0].baseUrl.includes("[REDACTED]"));
   });
+
+  test("P1 lifecycle: candidate restore, batch-dismiss, lesson edit/restore/delete without deleting repo files", async () => {
+    const repoId = computeRepoId(tmpRepo);
+
+    // Create two pending rule candidates for batch-dismiss & restore testing.
+    const candA = await api("/api/lessons", {
+      method: "POST",
+      body: {
+        title: "P1 batch candidate A",
+        problem: "Problem A",
+        solution: "Solution A",
+        tier: "rule",
+        repoPath: tmpRepo,
+      },
+    });
+    const candB = await api("/api/lessons", {
+      method: "POST",
+      body: {
+        title: "P1 batch candidate B",
+        problem: "Problem B",
+        solution: "Solution B",
+        tier: "rule",
+        repoPath: tmpRepo,
+      },
+    });
+    assert.equal(candA.status, 200);
+    assert.equal(candB.status, 200);
+
+    // Validation checks on batch-dismiss.
+    const emptyBatch = await api("/api/candidates/batch-dismiss", {
+      method: "POST",
+      body: { ids: [] },
+    });
+    assert.equal(emptyBatch.status, 400);
+    const oversizedBatch = await api("/api/candidates/batch-dismiss", {
+      method: "POST",
+      body: { ids: Array.from({ length: 101 }, (_, i) => `cand_${i}`) },
+    });
+    assert.equal(oversizedBatch.status, 400);
+
+    const revBeforeBatch = await api("/api/revision");
+    const batchResult = await api("/api/candidates/batch-dismiss", {
+      method: "POST",
+      body: {
+        ids: [candA.json.candidate.id, candB.json.candidate.id, "cand_does_not_exist"],
+      },
+    });
+    assert.equal(batchResult.status, 200, batchResult.text);
+    assert.equal(batchResult.json.ok, true);
+    assert.equal(batchResult.json.dismissedCount, 2);
+    assert.deepEqual(batchResult.json.notFoundIds, ["cand_does_not_exist"]);
+
+    const revAfterBatch = await api("/api/revision");
+    assert.notEqual(revAfterBatch.json.revision, revBeforeBatch.json.revision);
+
+    // Restore candA from dismissed -> pending.
+    const restoredCand = await api(
+      `/api/candidates/${encodeURIComponent(candA.json.candidate.id)}/restore`,
+      { method: "POST" },
+    );
+    assert.equal(restoredCand.status, 200, restoredCand.text);
+    assert.equal(restoredCand.json.candidate.status, "pending");
+
+    // Restoring a non-dismissed candidate must return 400.
+    const restoreAgain = await api(
+      `/api/candidates/${encodeURIComponent(candA.json.candidate.id)}/restore`,
+      { method: "POST" },
+    );
+    assert.equal(restoreAgain.status, 400);
+
+    // Apply candA as a rule file so we can verify lesson edit & delete NEVER touch the repo file.
+    const appliedRule = await api(
+      `/api/candidates/${encodeURIComponent(candA.json.candidate.id)}/apply`,
+      {
+        method: "POST",
+        body: {
+          targetTier: "rule",
+          ruleMode: "rule_file",
+          slug: "p1-lifecycle-rule",
+          title: "P1 Lifecycle Rule",
+          repoPath: tmpRepo,
+        },
+      },
+    );
+    assert.equal(appliedRule.status, 200, appliedRule.text);
+    const ruleFilePath = join(tmpRepo, ".agents", "rules", "auto-skill-p1-lifecycle-rule.md");
+    assert.equal(existsSync(ruleFilePath), true);
+    const ruleFileBefore = readFileSync(ruleFilePath, "utf8");
+    const lessonId = appliedRule.json.lesson.id;
+
+    // Edit lesson via PATCH /api/lessons/:id with secret redaction.
+    const secret = "sk-proj-edit-secret-1234567890abcdef";
+    const revBeforeEdit = await api("/api/revision");
+    const patched = await api(`/api/lessons/${encodeURIComponent(lessonId)}`, {
+      method: "PATCH",
+      body: {
+        title: "P1 Lifecycle Rule Edited",
+        problem: `Updated problem with token=${secret}`,
+        solution: "Updated solution",
+        errorSignature: "ERR_P1_EDITED",
+        tags: ["p1", "edited"],
+      },
+    });
+    assert.equal(patched.status, 200, patched.text);
+    assert.equal(patched.json.ok, true);
+    assert.equal(patched.json.writtenToDisk, false);
+    assert.equal(patched.json.lesson.title, "P1 Lifecycle Rule Edited");
+    assert.equal(patched.json.lesson.problem.includes(secret), false);
+    assert.ok(patched.json.lesson.problem.includes("[REDACTED]"));
+    assert.deepEqual(patched.json.lesson.tags, ["p1", "edited"]);
+    assert.equal(readFileSync(ruleFilePath, "utf8"), ruleFileBefore, "edit must not modify repo file");
+    const revAfterEdit = await api("/api/revision");
+    assert.notEqual(revAfterEdit.json.revision, revBeforeEdit.json.revision);
+
+    // Also verify POST /api/lessons/:id/update alias works.
+    const postUpdated = await api(`/api/lessons/${encodeURIComponent(lessonId)}/update`, {
+      method: "POST",
+      body: { solution: "Updated solution v2" },
+    });
+    assert.equal(postUpdated.status, 200, postUpdated.text);
+    assert.equal(postUpdated.json.lesson.solution, "Updated solution v2");
+
+    // Archive -> verify status=all search finds archived lesson -> restore to active.
+    const archived = await api(`/api/lessons/${encodeURIComponent(lessonId)}/archive`, {
+      method: "POST",
+    });
+    assert.equal(archived.status, 200);
+    const searchAll = await api(
+      `/api/lessons?repoId=${repoId}&status=all&q=${encodeURIComponent("ERR_P1_EDITED")}`,
+    );
+    assert.equal(searchAll.status, 200, searchAll.text);
+    assert.ok(
+      searchAll.json.lessons.some((item) => item.id === lessonId && item.status === "archived"),
+      "status=all search should include archived lessons",
+    );
+
+    const restoredLesson = await api(`/api/lessons/${encodeURIComponent(lessonId)}/restore`, {
+      method: "POST",
+    });
+    assert.equal(restoredLesson.status, 200, restoredLesson.text);
+    assert.equal(restoredLesson.json.lesson.status, "active");
+
+    // Delete SQLite lesson via DELETE /api/lessons/:id — must NOT delete the repo file!
+    const revBeforeDelete = await api("/api/revision");
+    const deleted = await api(`/api/lessons/${encodeURIComponent(lessonId)}`, {
+      method: "DELETE",
+    });
+    assert.equal(deleted.status, 200, deleted.text);
+    assert.equal(deleted.json.ok, true);
+    assert.equal(deleted.json.deleted, true);
+    assert.equal(deleted.json.deletedRepoFile, false);
+    assert.equal(existsSync(ruleFilePath), true, "deleting SQLite lesson must not delete repo file");
+    assert.equal(readFileSync(ruleFilePath, "utf8"), ruleFileBefore);
+    const revAfterDelete = await api("/api/revision");
+    assert.notEqual(revAfterDelete.json.revision, revBeforeDelete.json.revision);
+  });
+
+  test("P1 audit rollback and diagnostics real-time observability endpoints", async () => {
+    const repoId = computeRepoId(tmpRepo);
+    const ruleFilePath = join(tmpRepo, ".agents", "rules", "auto-skill-p1-lifecycle-rule.md");
+    const beforeOverwrite = readFileSync(ruleFilePath, "utf8");
+
+    // Create a candidate and overwrite the existing rule file so a backup is created.
+    const overwriteCand = await api("/api/lessons", {
+      method: "POST",
+      body: {
+        title: "P1 Rollback Overwrite",
+        problem: "Overwrite existing rule to test rollback",
+        solution: "Apply new version then roll back",
+        tier: "rule",
+        repoPath: tmpRepo,
+      },
+    });
+    assert.equal(overwriteCand.status, 200);
+    const overwritten = await api(
+      `/api/candidates/${encodeURIComponent(overwriteCand.json.candidate.id)}/apply`,
+      {
+        method: "POST",
+        body: {
+          targetTier: "rule",
+          ruleMode: "rule_file",
+          slug: "p1-lifecycle-rule",
+          title: "P1 Lifecycle Rule Overwritten V2",
+          markdownContent: "# P1 Lifecycle Rule Overwritten V2\n\nReplaced content.\n",
+          repoPath: tmpRepo,
+        },
+      },
+    );
+    assert.equal(overwritten.status, 200, overwritten.text);
+    assert.ok(overwritten.json.backupPath);
+    const afterOverwrite = readFileSync(ruleFilePath, "utf8");
+    assert.notEqual(afterOverwrite, beforeOverwrite);
+
+    // List audit logs and verify canRollback flag.
+    const auditList = await api(`/api/audit?repoId=${repoId}&limit=20`);
+    assert.equal(auditList.status, 200, auditList.text);
+    assert.ok(Array.isArray(auditList.json.auditLogs));
+    const rollbackable = auditList.json.auditLogs.find(
+      (entry) =>
+        entry.action === "apply_rule" &&
+        entry.backupPath === overwritten.json.backupPath &&
+        entry.canRollback === true,
+    );
+    assert.ok(rollbackable, "expected overwrite audit log to be marked canRollback=true");
+
+    // Preview rollback (must be read-only).
+    const rbPreview = await api(`/api/audit/${rollbackable.id}/rollback-preview`, {
+      method: "POST",
+    });
+    assert.equal(rbPreview.status, 200, rbPreview.text);
+    assert.equal(rbPreview.json.ok, true);
+    assert.equal(rbPreview.json.nextContent, beforeOverwrite);
+    assert.ok(rbPreview.json.unifiedDiff.includes("-# P1 Lifecycle Rule Overwritten V2"));
+    assert.equal(readFileSync(ruleFilePath, "utf8"), afterOverwrite);
+
+    // Execute rollback.
+    const revBeforeRollback = await api("/api/revision");
+    const rbApply = await api(`/api/audit/${rollbackable.id}/rollback`, {
+      method: "POST",
+    });
+    assert.equal(rbApply.status, 200, rbApply.text);
+    assert.equal(rbApply.json.ok, true);
+    assert.ok(rbApply.json.safetyBackupPath);
+    assert.equal(readFileSync(rbApply.json.safetyBackupPath, "utf8"), afterOverwrite);
+    assert.equal(readFileSync(ruleFilePath, "utf8"), beforeOverwrite);
+    assert.equal(rbApply.json.rollbackAuditLog.action, "rollback");
+    const revAfterRollback = await api("/api/revision");
+    assert.notEqual(revAfterRollback.json.revision, revBeforeRollback.json.revision);
+
+    // Invalid audit IDs return 400 / 404.
+    const badAuditId = await api("/api/audit/not-a-number/rollback-preview", { method: "POST" });
+    assert.equal(badAuditId.status, 400);
+    const missingAudit = await api("/api/audit/999999/rollback-preview", { method: "POST" });
+    assert.equal(missingAudit.status, 404);
+
+    // Verify diagnostics observability fields on both /api/overview and /api/diagnostics.
+    const overview = await api(`/api/overview?repoId=${repoId}`);
+    assert.equal(overview.status, 200, overview.text);
+    assert.ok(Array.isArray(overview.json.recentToolEvents));
+    assert.ok(overview.json.recentToolEvents.length >= 1);
+    assert.ok(overview.json.recentToolEvents.length <= 15);
+    assert.equal(typeof overview.json.recentToolEvents[0].toolName, "string");
+    assert.equal(typeof overview.json.recentToolEvents[0].repoName, "string");
+    assert.equal(typeof overview.json.recentToolEvents[0].isError, "boolean");
+    assert.ok(Array.isArray(overview.json.recentAuditLogs));
+    assert.ok(overview.json.recentAuditLogs.length >= 1);
+    assert.equal(typeof overview.json.recentAuditLogs[0].canRollback, "boolean");
+    assert.equal(typeof overview.json.lastCapturedEventAt, "string");
+    assert.ok(overview.json.spoolStatus);
+    assert.equal(typeof overview.json.spoolStatus.fileSizeBytes, "number");
+    assert.equal(typeof overview.json.spoolStatus.consumedBytes, "number");
+    assert.equal(typeof overview.json.spoolStatus.pendingBytes, "number");
+
+    const diag = await api(`/api/diagnostics?repoId=${repoId}&eventsLimit=5&auditLimit=5`);
+    assert.equal(diag.status, 200, diag.text);
+    assert.ok(diag.json.recentToolEvents.length <= 5);
+    assert.ok(diag.json.recentAuditLogs.length <= 5);
+    assert.equal(typeof diag.json.spoolStatus.fileSizeBytes, "number");
+    assert.equal(typeof diag.json.lastCapturedEventAt, "string");
+  });
 });
 
 describe("sidecar UI static security scan", () => {
@@ -833,6 +1096,13 @@ describe("sidecar UI static security scan", () => {
     assert.ok(contents.js.includes("/api/revision"));
     assert.ok(contents.js.includes("visibilityState"));
     assert.ok(contents.js.includes("activeElement"));
+    assert.ok(contents.js.includes("/api/candidates/batch-dismiss"));
+    assert.ok(contents.js.includes("/restore"));
+    assert.ok(contents.js.includes("/api/audit/"));
+    assert.ok(contents.js.includes("rollback-preview"));
+    assert.ok(contents.js.includes("spoolStatus"));
+    assert.ok(contents.js.includes("recentToolEvents"));
+    assert.ok(contents.js.includes("hasDirtyLessonEditDraft"));
 
     assert.ok(contents.css.includes(":root.dark"));
     assert.ok(contents.css.includes('body[data-agy-theme="dark"]'));

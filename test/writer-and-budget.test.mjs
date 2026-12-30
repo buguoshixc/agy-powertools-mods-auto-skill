@@ -26,7 +26,10 @@ import {
 } from "../dist/index.js";
 import {
   applyPromotion,
+  applyRollback,
+  isAuditLogRollbackable,
   previewPromotion,
+  previewRollback,
 } from "../dist/writer/applier.js";
 import {
   estimateTokens,
@@ -1007,5 +1010,241 @@ describe("writer/applier: memory promotion", () => {
     assert.equal(audits[0].backupPath, "");
     assert.equal(audits[0].detail.tier, "memory");
     assert.equal(audits[0].detail.lessonId, result.lesson.id);
+  });
+});
+
+describe("writer/applier: safe backup rollback", () => {
+  test("previews read-only diff, applies rollback with safety backup, and supports rolling back a rollback", (t) => {
+    const env = setupPromotionEnv(t, "rollback-ok");
+    const slug = "rollback-demo";
+    const targetAbsolute = join(env.repoDir, ".agents", "rules", `auto-skill-${slug}.md`);
+
+    const v1 = applyPromotion(
+      baseRequest(env, {
+        slug,
+        title: "Version 1 rule",
+        resolutionSummary: "Use pnpm test in v1.",
+      }),
+      env.repository,
+    );
+    assert.equal(v1.backupPath, null);
+    const contentV1 = readFileSync(targetAbsolute, "utf8");
+
+    const v2 = applyPromotion(
+      baseRequest(env, {
+        slug,
+        title: "Version 2 rule",
+        resolutionSummary: "Use pnpm test --filter api in v2.",
+      }),
+      env.repository,
+    );
+    assert.ok(v2.backupPath);
+    const contentV2 = readFileSync(targetAbsolute, "utf8");
+    assert.notEqual(contentV1, contentV2);
+
+    const audits = env.repository.listAuditLogs({ repoId: env.repoId, action: "apply_rule" });
+    const v2Audit = audits[0];
+    const v1Audit = audits[1];
+    assert.equal(
+      isAuditLogRollbackable(v1Audit, { dataDir: env.dataDir, repo: env.repository }),
+      false,
+    );
+    assert.equal(
+      isAuditLogRollbackable(v2Audit, { dataDir: env.dataDir, repo: env.repository }),
+      true,
+    );
+
+    const preview = previewRollback(v2Audit.id, { dataDir: env.dataDir, repo: env.repository });
+    assert.equal(preview.auditLogId, v2Audit.id);
+    assert.equal(preview.targetRelativePath, `.agents/rules/auto-skill-${slug}.md`);
+    assert.equal(preview.targetExists, true);
+    assert.equal(preview.nextContent, contentV1);
+    assert.ok(preview.unifiedDiff.includes("-# Version 2 rule\n"));
+    assert.ok(preview.unifiedDiff.includes("+# Version 1 rule\n"));
+    assert.equal(readFileSync(targetAbsolute, "utf8"), contentV2, "preview must be read-only");
+
+    const applied = applyRollback(v2Audit.id, { dataDir: env.dataDir, repo: env.repository });
+    assert.equal(applied.ok, true);
+    assert.equal(applied.targetRelativePath, `.agents/rules/auto-skill-${slug}.md`);
+    assert.equal(applied.restoredFromBackupPath, v2Audit.backupPath);
+    assert.ok(applied.safetyBackupPath);
+    assert.equal(readFileSync(applied.safetyBackupPath, "utf8"), contentV2);
+    assert.equal(readFileSync(targetAbsolute, "utf8"), contentV1);
+    assert.equal(applied.rollbackAuditLog.action, "rollback");
+    assert.equal(applied.rollbackAuditLog.backupPath, applied.safetyBackupPath);
+    assert.equal(applied.rollbackAuditLog.detail.sourceAuditLogId, v2Audit.id);
+
+    // Rolling back the rollback audit log restores v2 cleanly.
+    assert.equal(
+      isAuditLogRollbackable(applied.rollbackAuditLog, {
+        dataDir: env.dataDir,
+        repo: env.repository,
+      }),
+      true,
+    );
+    const redo = applyRollback(applied.rollbackAuditLog.id, {
+      dataDir: env.dataDir,
+      repo: env.repository,
+    });
+    assert.equal(redo.ok, true);
+    assert.equal(readFileSync(targetAbsolute, "utf8"), contentV2);
+  });
+
+  test("rejects out-of-bounds backups, symlinked backups, and unsafe target paths", (t) => {
+    const env = setupPromotionEnv(t, "rollback-guard");
+    const targetAbsolute = join(env.repoDir, ".agents", "rules", "auto-skill-guard.md");
+    writeText(targetAbsolute, "# Current\n");
+
+    // 1. Backup outside <dataDir>/backups/
+    const outsideBackup = writeText(join(env.root, "outside.bak"), "# Evil backup\n");
+    const outsideBackupAudit = env.repository.insertAuditLog({
+      repoId: env.repoId,
+      action: "apply_rule",
+      targetPath: targetAbsolute,
+      backupPath: outsideBackup,
+    });
+    assert.equal(
+      isAuditLogRollbackable(outsideBackupAudit, { dataDir: env.dataDir, repo: env.repository }),
+      false,
+    );
+    assert.throws(
+      () => previewRollback(outsideBackupAudit.id, { dataDir: env.dataDir, repo: env.repository }),
+      /outside backups|Backups directory/i,
+    );
+    assert.throws(
+      () => applyRollback(outsideBackupAudit.id, { dataDir: env.dataDir, repo: env.repository }),
+      /outside backups|Backups directory/i,
+    );
+
+    // Create legitimate backups root and backup file for subsequent checks.
+    const backupDir = resolveBackupDir(env.dataDir, env.repoId);
+    const validBackup = writeText(join(backupDir, "valid.bak"), "# Restored\n");
+
+    // 2. Backup inside a symlink/junction directory under <dataDir>/backups/
+    const outsideBackupDir = join(env.root, "outside-bak-dir");
+    writeText(join(outsideBackupDir, "linked.bak"), "# Linked backup\n");
+    const linkedBackupSubdir = join(env.dataDir, "backups", "linked-sub");
+    try {
+      symlinkSync(
+        outsideBackupDir,
+        linkedBackupSubdir,
+        process.platform === "win32" ? "junction" : "dir",
+      );
+    } catch (error) {
+      if (!error || (error.code !== "EPERM" && error.code !== "EACCES")) throw error;
+    }
+    if (existsSync(linkedBackupSubdir)) {
+      const linkedDirAudit = env.repository.insertAuditLog({
+        repoId: env.repoId,
+        action: "apply_rule",
+        targetPath: targetAbsolute,
+        backupPath: join(linkedBackupSubdir, "linked.bak"),
+      });
+      assert.equal(
+        isAuditLogRollbackable(linkedDirAudit, { dataDir: env.dataDir, repo: env.repository }),
+        false,
+      );
+      assert.throws(
+        () => previewRollback(linkedDirAudit.id, { dataDir: env.dataDir, repo: env.repository }),
+        /symbolic link|outside backups/i,
+      );
+      assert.throws(
+        () => applyRollback(linkedDirAudit.id, { dataDir: env.dataDir, repo: env.repository }),
+        /symbolic link|outside backups/i,
+      );
+    }
+
+    // 3. Symlinked backup file inside backupDir (when OS allows file symlinks)
+    const symlinkBackupFile = join(backupDir, "symlink.bak");
+    let fileSymlinkCreated = false;
+    try {
+      symlinkSync(outsideBackup, symlinkBackupFile, "file");
+      fileSymlinkCreated = true;
+    } catch (error) {
+      if (!error || (error.code !== "EPERM" && error.code !== "EACCES")) throw error;
+    }
+    if (fileSymlinkCreated) {
+      const symlinkFileAudit = env.repository.insertAuditLog({
+        repoId: env.repoId,
+        action: "apply_rule",
+        targetPath: targetAbsolute,
+        backupPath: symlinkBackupFile,
+      });
+      assert.equal(
+        isAuditLogRollbackable(symlinkFileAudit, { dataDir: env.dataDir, repo: env.repository }),
+        false,
+      );
+      assert.throws(
+        () => previewRollback(symlinkFileAudit.id, { dataDir: env.dataDir, repo: env.repository }),
+        /symbolic link/i,
+      );
+    }
+
+    // 4. Target outside repoRoot
+    const outsideTarget = writeText(join(env.root, "outside-target.md"), "# Keep me\n");
+    const outsideTargetAudit = env.repository.insertAuditLog({
+      repoId: env.repoId,
+      action: "apply_rule",
+      targetPath: outsideTarget,
+      backupPath: validBackup,
+    });
+    assert.equal(
+      isAuditLogRollbackable(outsideTargetAudit, { dataDir: env.dataDir, repo: env.repository }),
+      false,
+    );
+    assert.throws(
+      () => applyRollback(outsideTargetAudit.id, { dataDir: env.dataDir, repo: env.repository }),
+      /outside repository root/i,
+    );
+    assert.equal(readFileSync(outsideTarget, "utf8"), "# Keep me\n");
+
+    // 5. Forbidden target path (agy-powertools inside repo)
+    const forbiddenTarget = join(env.repoDir, "agy-powertools", "ai-providers.json");
+    const forbiddenAudit = env.repository.insertAuditLog({
+      repoId: env.repoId,
+      action: "apply_rule",
+      targetPath: forbiddenTarget,
+      backupPath: validBackup,
+    });
+    assert.equal(
+      isAuditLogRollbackable(forbiddenAudit, { dataDir: env.dataDir, repo: env.repository }),
+      false,
+    );
+    assert.throws(
+      () => applyRollback(forbiddenAudit.id, { dataDir: env.dataDir, repo: env.repository }),
+      /forbidden/i,
+    );
+
+    // 6. Symlinked target parent directory inside repo
+    const linkTargetParent = join(env.repoDir, "linked-rules");
+    const outsideTargetDir = join(env.root, "outside-target-dir");
+    mkdirSync(outsideTargetDir, { recursive: true });
+    try {
+      symlinkSync(
+        outsideTargetDir,
+        linkTargetParent,
+        process.platform === "win32" ? "junction" : "dir",
+      );
+    } catch (error) {
+      if (!error || (error.code !== "EPERM" && error.code !== "EACCES")) throw error;
+    }
+    if (existsSync(linkTargetParent)) {
+      const symlinkTargetAudit = env.repository.insertAuditLog({
+        repoId: env.repoId,
+        action: "apply_rule",
+        targetPath: join(linkTargetParent, "escape.md"),
+        backupPath: validBackup,
+      });
+      assert.equal(
+        isAuditLogRollbackable(symlinkTargetAudit, { dataDir: env.dataDir, repo: env.repository }),
+        false,
+      );
+      assert.throws(
+        () => applyRollback(symlinkTargetAudit.id, { dataDir: env.dataDir, repo: env.repository }),
+        /symbolic link|outside repository/i,
+      );
+    }
+
+    assert.equal(readFileSync(targetAbsolute, "utf8"), "# Current\n");
   });
 });
